@@ -150,10 +150,10 @@ export function readTargets(raw, args, task) {
   if (raw === 'read_document') return [task.readBases?.[args.knowledge_id]];
   return ['search_knowledge', 'grep_chunks', 'ask', 'wiki_search'].includes(raw) ? args.knowledge_base_ids : [args.knowledge_base_id];
 }
-export function gateReason(exec, state, { internalWrite = false, internalRead = false, planActive = false } = {}) {
+export function gateReason(exec, state, { internalWrite = false, internalRead = false, planActive = false, mcpPrefix = MCP_PREFIX } = {}) {
   const name = exec.name;
   const task = currentTask(state);
-  const raw = name.startsWith(MCP_PREFIX) ? name.slice(MCP_PREFIX.length) : null;
+  const raw = name.startsWith(mcpPrefix) ? name.slice(mcpPrefix.length) : null;
   const planning = planActive || state.planActive || task?.planOnly === true;
   if (raw && WRITE_NAMES.has(raw)) {
     if (state.child) return '子智能体不得写回知识库；将候选知识和证据交给主智能体。';

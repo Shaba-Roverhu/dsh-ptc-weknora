@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "PTC knowledge enhancement",
-    "description": "After installation, create a session and select PTC 知识增强 (ptc-weknora). Substantive tasks query WeKnora silently by default. Ask for knowledge status on demand. The main agent verifies and deduplicates knowledge before writeback. Project title paths are logical groups, not folders. Design-only work does not write; failures remain pending. The original PTC mode, default mode and WeKnora service stay unchanged."
+    "description": "Connect to WeKnora here or reuse an existing MCP server. Select PTC 知识增强 in a new session to retrieve sources before work and save verified findings. Ask for status at any time. Read-only work and plans never write to the knowledge base."
   }
 }

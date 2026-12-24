@@ -2,6 +2,9 @@
 # (dsh-web-app/presets/ptc.patch.yml).
 # The scoped knowledge flow mounts the same PTC root; do not mount it twice.
 - insert:
+    - id: ptc-weknora-settings
+      name: '@shabahu/dsh-ptc-weknora'
+      config: {}
     - id: preset-ptc-weknora
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -137,5 +140,5 @@
             name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true
           - id: weknora-flow
-            name: '@shabahu/dsh-ptc-weknora'
+            name: '@shabahu/dsh-ptc-weknora/flow'
             config: {}

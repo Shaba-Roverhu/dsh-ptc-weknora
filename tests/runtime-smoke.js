@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import * as flow from '../index.js';
+import * as settings from '../settings.js';
 const require = createRequire(path.join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve(name)).href);
 const { default: SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt');
@@ -108,6 +109,8 @@ const registerCatalog = () => register(catalogName, async args => { catalogCalls
 let removeCatalog = registerCatalog();
 for (const raw of ['search_knowledge', 'grep_chunks', 'list_documents', 'read_document', 'add_document', 'update_document', 'delete_document']) register('mcp__weknora-zcode__' + raw, async args => remote(raw, args));
 register('bash', async () => 'fixture command only');
+const settingsFiber = ctx.plugin(settings);
+await settingsFiber.await();
 await ctx.plugin(flow);
 const session = (await (async () => {
   // Build data, then the Session, then publish: prepare → enter → announce.
@@ -639,6 +642,90 @@ try {
     assert.equal((await write({ action: 'commit', entryId: entry.id })).status, expected);
   }
   assert.equal([...docs.values()].filter(d => d.title === 'test/项目索引').length, 1); checks++;
+
+  // Drive the installed settings service with an in-memory profile entry. The
+  // provider operates on a fresh fixture and never reads or writes a real profile.
+  const { SettingsForms } = await load('@deepseek-ai/dsh-settings');
+  const { updateVolatile } = await load('@deepseek-ai/cosmokit');
+  const entry = { id: 'fixture:ptc-weknora-settings', options: { id: settings.name, config: {} }, fiber: settingsFiber };
+  ctx.provide('loader', { await: async () => {} });
+  ctx.provide('profileContext', { home: import.meta.filename });
+  ctx.provide('configEditor', {
+    entries: () => [entry],
+    configuration: () => [{ entry, inherited: {}, override: entry.options.config }],
+    async edit(target, change) {
+      assert.equal(target, entry);
+      const next = change(entry.options.config, {});
+      const candidate = settings.Config(next);
+      entry.options.config = next;
+      for (const [key, ref] of Object.entries(candidate)) updateVolatile(settingsFiber.effectiveConfig[key], ref);
+      await settingsFiber.ctx.parallel('loader/volatile-update', Object.keys(candidate).map(key => [key]));
+    },
+  });
+  await ctx.plugin(SettingsForms);
+  const describe = () => ctx.settings.describe({ redactSecrets: true })[0];
+  const initial = describe();
+  assert.equal(initial.ns, 'ptc-weknora-settings');
+  assert.equal(initial.autoGenerate, false);
+  assert.deepEqual(initial.value, { serverName: 'weknora-zcode', url: '', auth: 'bearer', credentialRef: '', timeoutMs: 60000 }); checks++;
+  async function configure(values) {
+    const ops = Object.entries({ ...initial.value, ...values }).map(([key, value]) => ({ op: 'set', path: [key], value }));
+    await ctx.settings.mutate(settings.name, ops, describe().revision);
+    assert.deepEqual(describe().value, { ...initial.value, ...values });
+  }
+  assert.throws(() => settings.Config({ serverName: 'bad name' }));
+  assert.throws(() => settings.Config({ credentialRef: 'SECRET_KEY' }));
+  assert.throws(() => settings.Config({ url: 'https://example.org/mcp?key=unsafe' }));
+  assert.throws(() => settings.Config({ timeoutMs: 0 })); checks++;
+  const pending = await write({ ...general, title: 'connection-specific' });
+  for (const raw of ['list_knowledge_bases', 'list_documents', 'search_knowledge', 'add_document']) {
+    register('mcp__team__' + raw, async args => raw === 'search_knowledge' ? searchXml([]) : raw === 'list_documents' ? { documents: [] } : remote(raw, args));
+  }
+  await configure({ serverName: 'team' });
+  assert.match((await run('knowledge_task', { action: 'continue' })).error.message, /连接已更改/);
+  assert.equal((await lifecycle(begin)).targetId, 'team');
+  assert.match((await run('knowledge_writeback', { action: 'commit', entryId: pending.id })).error.message, /连接已更改/);
+  assert.match((await run('mcp__team__add_document', {})).error.message, /绕过/);
+  assert.match((await run(catalogName, {})).error.message, /当前选择/);
+  assert.ok(session.snapshotEvents().some(e => e.type === 'tool/ptc-dispatch' && e.data.name === 'mcp__team__list_knowledge_bases')); checks++;
+
+  // Use the installed MCP transport, intercepting every request inside this process.
+  const fetch = globalThis.fetch;
+  const credentialRef = 'PTC_WEKNORA_' + 'a'.repeat(32);
+  const url = 'https://example.invalid/mcp/fixture';
+  const requests = [];
+  const removeCredentials = ctx.provide('credentials', { resolve: async key => key === credentialRef ? { value: 'fixture-value' } : undefined });
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    if (req.method !== 'POST') return new Response(null, { status: 405 });
+    const { id, method, params } = await req.json();
+    requests.push({ url: req.url, auth: req.headers.get('Authorization'), apiKey: req.headers.get('X-API-Key'), method });
+    if (id == null) return new Response(null, { status: 202 });
+    let result;
+    if (method === 'initialize') result = { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
+    else if (method === 'tools/list') result = { tools: ['list_knowledge_bases', 'search_knowledge'].map(name => ({ name, inputSchema: { type: 'object' } })) };
+    else if (method === 'tools/call') result = { content: [{ type: 'text', text: JSON.stringify(params.name === 'list_knowledge_bases' ? { knowledge_bases: bases } : { results: [] }) }] };
+    else return Response.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'unknown method' } });
+    return Response.json({ jsonrpc: '2.0', id, result });
+  };
+  try {
+    await configure({ url, credentialRef, timeoutMs: 2000 });
+    const direct = await lifecycle({ action: 'begin', topic: 'direct fixture' });
+    assert.equal(direct.retrieval, 'selection_required', JSON.stringify([direct.error, requests]));
+    assert.ok(requests.some(r => r.method === 'tools/call'));
+    assert.ok(requests.every(r => r.url === url && r.auth === 'Bearer fixture-value'));
+    assert.doesNotMatch(JSON.stringify(session.snapshotEvents()), /fixture-value|example\.invalid/); checks++;
+    await configure({ url: url + '/v2', auth: 'api-key', credentialRef });
+    const count = requests.length;
+    assert.equal((await lifecycle({ action: 'begin', topic: 'another endpoint' })).retrieval, 'selection_required');
+    assert.ok(requests.slice(count).some(r => r.method === 'tools/call' && r.url === url + '/v2' && r.apiKey === 'fixture-value' && !r.auth)); checks++;
+    await configure({ url, credentialRef: '' });
+    assert.doesNotMatch((await capture(agent)).prompt.sections.find(s => s.name === 'tools:sdk').text, /mcp__ptc-weknora__/); checks++;
+    await configure({});
+    assert.equal((await lifecycle(begin)).targetId, 'weknora-zcode');
+    assert.match((await run('mcp__team__add_document', {})).error.message, /当前选择/);
+    assert.doesNotMatch((await capture(agent)).prompt.sections.find(s => s.name === 'tools:sdk').text, /mcp__ptc-weknora__/); checks++;
+  } finally { globalThis.fetch = fetch; await removeCredentials(); }
 
   let steered = false;
   intercept = raw => {

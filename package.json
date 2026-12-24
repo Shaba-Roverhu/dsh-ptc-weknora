@@ -1,11 +1,15 @@
 {
   "name": "@shabahu/dsh-ptc-weknora",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "A separate PTC mode for retrieval-first work and verified WeKnora knowledge writeback.",
   "type": "module",
   "license": "MIT",
   "files": [
     "index.js",
+    "settings.js",
+    "runtime.js",
+    "connection.js",
+    "client.js",
     "state.js",
     "project.js",
     "evidence.js",
@@ -18,7 +22,9 @@
     "docs/images/knowledge-flow.svg"
   ],
   "exports": {
-    ".": "./index.js",
+    ".": "./settings.js",
+    "./flow": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -28,6 +34,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
   },
   "repository": {
