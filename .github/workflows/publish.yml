@@ -1,19 +1,49 @@
-name: Publish npm package
+name: Build and publish npm package
+
 on:
   push:
+    branches: [main]
     tags: ['v*.*.*']
   workflow_dispatch:
+
 permissions:
   contents: read
+
+env:
+  PACKAGE_NAME: '@shabahu/dsh-ptc-weknora'
+
+# One queue per ref kind: main builds supersede each other, tag releases never cancel a pending release.
 concurrency:
-  group: npm-${{ github.ref }}
-  cancel-in-progress: false
+  group: npm-${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'verify' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  publish:
-    if: github.repository == 'Shaba-Roverhu/dsh-ptc-weknora' && github.ref_type == 'tag'
-    environment: npm
+  verify:
+    if: github.repository == 'Shaba-Roverhu/dsh-ptc-weknora'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Validate package and stable version tag
+        shell: bash
+        run: node .github/scripts/publish.mjs verify
+      - run: "node --test tests/*.test.js"
+      - run: npm pack --dry-run --ignore-scripts
+
+  publish:
+    if: github.repository == 'Shaba-Roverhu/dsh-ptc-weknora' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    environment: 'npm'
+    runs-on: ubuntu-latest
+    # Must exceed the 15 minute npm availability wait inside publish.mjs check.
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -21,33 +51,46 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: '24'
+          node-version: 24
           package-manager-cache: false
-          registry-url: 'https://registry.npmjs.org'
-      - name: Verify tag, manifest and tests
-        run: |
-          set -euo pipefail
-          [[ $GITHUB_REF_NAME =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          test "$(node -p "require('./package.json').name")" = "@shabahu/dsh-ptc-weknora"
-          test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
-          node --test tests/*.test.js
-      - name: Build and publish using npm trusted publishing
+      - name: Publish via npm trusted publishing (OIDC)
         shell: bash
-        run: |
-          set -euo pipefail
-          unset NODE_AUTH_TOKEN NPM_TOKEN
-          npm_version=$(npm -v) node -e 'const [a,b] = process.env.npm_version.split(".").map(Number); if (a < 11 || (a === 11 && b < 6)) throw Error("upgrade npm for OIDC")'
-          npm pack --ignore-scripts --json > "$RUNNER_TEMP/packed.json"
-          file=$(node -p 'require(process.env.RUNNER_TEMP + "/packed.json")[0].filename')
-          local_sha=$(node -p 'require(process.env.RUNNER_TEMP + "/packed.json")[0].integrity')
-          spec="@shabahu/dsh-ptc-weknora@${GITHUB_REF_NAME#v}"
-          if remote=$(npm view "$spec" dist.integrity --prefer-online 2>"$RUNNER_TEMP/lookup"); then
-            test "$remote" = "$local_sha" || { echo "Immutable version conflict"; exit 1; }
-            echo "Existing publication matches the build."
-          elif grep -q E404 "$RUNNER_TEMP/lookup"; then
-            npm publish "$file" --access public --ignore-scripts --registry=https://registry.npmjs.org/
-          else
-            echo "Registry lookup failed; not publishing."; exit 1
-          fi
+        run: node .github/scripts/publish.mjs publish
+      - name: Verify the published package on npm
+        shell: bash
+        run: node .github/scripts/publish.mjs check
+      - name: Keep the verified tarball for the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-tarball
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.repository == 'Shaba-Roverhu/dsh-ptc-weknora' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-tarball
+          path: dist/
+      - name: Create the GitHub Release with the same tarball
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/publish.mjs release
