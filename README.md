@@ -1,10 +1,12 @@
 # DSH PTC-WeKnora · PTC 知识增强
 
+[![npm 版本](https://img.shields.io/npm/v/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![npm 每月下载量](https://img.shields.io/npm/dm/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 在 DeepSeek Harness（DSH）里处理项目时，先查团队在 WeKnora 中留下的记录，再对照原文和当前代码解决问题。任务完成后，只把经过验证、值得复用的结论写回知识库。**默认不播报检索过程，也不在答复末尾追加知识库报告。**
 
 [安装与启用](#安装与启用) · [第一次使用](#第一次使用) · [日常用法](#日常用法) · [常见问题](#常见问题) · [更新与卸载](#更新与卸载) · [开发与维护](#开发与维护)
 
-> **v0.2.12** · PTC 知识增强
+> **v0.2.12** · PTC 知识增强 · 源码采用 [MIT 许可证](LICENSE)。
 >
 > 这是独立的 `ptc-weknora` 模式，不替换原有 PTC，也不改变默认模式。需要 DSH 和已授权的 WeKnora MCP 连接，**不需要安装 Node.js、执行 `npm install` 或构建插件**。
 
