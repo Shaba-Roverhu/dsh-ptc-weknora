@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="306" viewBox="0 0 1080 306" role="img" aria-labelledby="title desc">
+  <title id="title">从项目问题到可复用的团队知识</title>
+  <desc id="desc">限定检索范围并核验原文。只读任务交付带来源的答复，不写库。实施任务经过验证后，只将可复用的新结论查重、写回并读回核实。</desc>
+  <rect width="1080" height="306" rx="22" fill="#112641"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3">
+    <path stroke="#8ca7c5" d="M248 153h40m-8-8 8 8-8 8M510 153h33q15 0 15-15v-42q0-15 15-15h28m-8-8 8 8-8 8"/>
+    <path stroke="#63dfbd" d="M543 153q15 0 15 15v42q0 15 15 15h28m-8-8 8 8-8 8"/>
+    <circle cx="549" cy="153" r="6" fill="#e7f0ff" stroke="#112641"/>
+  </g>
+  <g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+    <g fill="#1c385b" stroke="#365575">
+      <rect x="28" y="54" width="220" height="198" rx="16"/>
+      <rect x="290" y="54" width="220" height="198" rx="16"/>
+      <rect x="604" y="24" width="448" height="114" rx="16"/>
+      <rect x="604" y="168" width="448" height="114" rx="16" fill="#103d40" stroke="#266b68"/>
+    </g>
+    <g fill="none" stroke="#99bcff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="132" cy="109" r="18"/><path d="m145 122 14 14"/>
+      <path d="M414 110V89h-34v44h16m-7-32h16m-16 9h9"/>
+      <path d="m402 126 7 7 15-17" stroke="#63dfbd"/>
+    </g>
+    <g text-anchor="middle">
+      <g fill="#f3f7ff" font-weight="700" font-size="26">
+        <text x="138" y="180">限定范围检索</text><text x="400" y="180">核验原文</text>
+      </g>
+      <g fill="#bfd2e9" font-size="19">
+        <text x="138" y="216">项目与授权知识库</text><text x="400" y="216">读完命中，核对来源</text>
+      </g>
+    </g>
+    <g font-weight="700" font-size="24">
+      <text x="632" y="70" fill="#b0cbff">只读</text><text x="710" y="70" fill="#f3f7ff">回答问题，注明来源</text>
+      <text x="632" y="214" fill="#77e7c7">实施</text><text x="710" y="214" fill="#edfffa">验证结果，再决定是否写回</text>
+    </g>
+    <g font-size="19">
+      <text x="632" y="107" fill="#bfd2e9">讨论、评审或计划不会改动知识库。</text>
+      <text x="632" y="251" fill="#b0e0d6">可复用的新结论：查重 → 写回 → 回读核实</text>
+    </g>
+  </g>
+</svg>

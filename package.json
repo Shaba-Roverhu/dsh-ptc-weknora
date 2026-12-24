@@ -1,0 +1,41 @@
+{
+  "name": "@shabahu/dsh-ptc-weknora",
+  "version": "0.2.11",
+  "description": "A separate PTC mode for retrieval-first work and verified WeKnora knowledge writeback.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "files": [
+    "index.js",
+    "state.js",
+    "project.js",
+    "evidence.js",
+    "repository.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/en.json",
+    "locale/zh.json",
+    "docs/knowledge-flow.md",
+    "docs/images/knowledge-flow.svg"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shaba-Roverhu/dsh-ptc-weknora.git"
+  },
+  "homepage": "https://github.com/Shaba-Roverhu/dsh-ptc-weknora#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  }
+}
