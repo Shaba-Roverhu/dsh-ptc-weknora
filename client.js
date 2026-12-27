@@ -107,6 +107,12 @@
     });
   }
 
+  // Credential RPCs resolve to RemoteResult even on a transport failure.
+  async function unsetCredential(credentials, ref) {
+    try { return (await credentials.unset(ref)).ok === true; }
+    catch { return false; }
+  }
+
   // Host-owned settings form: only explicit saves persist edits.
   // Stage a new key under a fresh reference. A failed edit cannot rotate the
   // credential of a running connection or send the new key to its old URL.
@@ -128,20 +134,25 @@
     if (token) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       credentialRef = 'PTC_WEKNORA_' + Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
-      try { await credentials.set(credentialRef, token); }
+      try { if (!(await credentials.set(credentialRef, token)).ok) return 'secretFailed'; }
       catch { return 'secretFailed'; }
     } else if (needsKey && !credentialRef) return 'needToken';
     const values = { serverName, url, auth, credentialRef, timeoutMs };
     const ops = Object.entries(values).map(([key, value]) => ({ op: 'set', path: [key], value }));
-    // A transport failure is ambiguous. Only discard a staged key on a definite refusal.
     const ok = await form.mutate(ops, base.revision);
     if (!ok) {
-      if (token && form.getSnapshot().value?.credentialRef !== credentialRef) await credentials.unset(credentialRef);
+      // A lost response and failed recovery can leave the old snapshot in place.
+      // Only retire a staged key if a newer revision proves it is not in use.
+      if (token) {
+        const live = form.getSnapshot();
+        if (live.status !== 'ready' || !(live.revision > base.revision) ||
+            !live.value || live.value.credentialRef === credentialRef) return 'saveFailed';
+        if (!await unsetCredential(credentials, credentialRef)) return 'rollbackFailed';
+      }
       return 'conflict';
     }
     if (prior.credentialRef && prior.credentialRef !== credentialRef) {
-      try { await credentials.unset(prior.credentialRef); }
-      catch { return 'cleanupFailed'; }
+      if (!await unsetCredential(credentials, prior.credentialRef)) return 'cleanupFailed';
     }
     return 'saved';
   }
@@ -176,6 +187,7 @@
       secretFailed: ["无法保存凭据，请检查 DSH 凭据服务。","Could not store the credential. Check DSH credentials."],
       conflict: ["未保存。配置已变化或被拒绝，请放弃更改后重新编辑。","Save refused or settings changed. Discard edits and try again."],
       saveFailed: ["未能确认保存结果，请重新打开插件详情核对。","Could not confirm the save. Reopen the plugin page to check."],
+      rollbackFailed: ["配置未保存，暂存的令牌未能清除，请检查 DSH 凭据。","Save refused. Could not remove the staged token. Check DSH credentials."],
       cleanupFailed: ["配置已保存，但未能清除旧凭据，请检查 DSH 凭据。","Saved, but the previous credential could not be removed. Check DSH credentials."],
       readOnly: ["当前配置只读。","These settings are read-only."],
       loading: ["正在读取配置…","Loading settings…"],
@@ -251,6 +263,7 @@
   function factory(require) {
     const React = require('react');
     return {
+      // Cordis 4.3 normalizes this to remote:credentials; 4.2 needs the dot.
       inject: ['slots', 'locale', 'configForms', 'remote', 'remote.credentials'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh: dictionary(0), en: dictionary(1) }));

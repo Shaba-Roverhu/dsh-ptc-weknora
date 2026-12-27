@@ -70,14 +70,49 @@ const base = { revision: 3, writable: true, value: { serverName: 'weknora-zcode'
 const draft = { ...base.value, mode: 'direct', token: '', seconds: '80' };
 function services(accepted = true) {
   const calls = [], secrets = new Map([[ref, true]]);
-  const form = { getSnapshot: () => base, async mutate(ops, revision) {
+  let snapshot = base;
+  const form = { getSnapshot: () => snapshot, async mutate(ops, revision) {
     assert.equal(revision, base.revision);
     calls.push(Object.fromEntries(ops.map(op => [op.path[0], op.value])));
+    if (!accepted) snapshot = { ...base, status: 'ready', revision: base.revision + 1 };
     return accepted;
   } };
-  const credentials = { set: (id, value) => secrets.set(id, value), unset: id => secrets.delete(id) };
-  return { calls, secrets, save: (changes, initial = base) => saveConnection(form, credentials, initial, { ...draft, ...changes }) };
+  const credentials = {
+    async set(id, value) { secrets.set(id, value); return { ok: true }; },
+    async unset(id) { secrets.delete(id); return { ok: true }; },
+  };
+  return { calls, secrets, credentials, form, save: (changes, initial = base) => saveConnection(form, credentials, initial, { ...draft, ...changes }) };
 }
+
+test('a failed credential RPC cannot replace a working key or report a successful save', async () => {
+  const { credentials, save, calls, secrets } = services();
+  credentials.set = async () => ({ ok: false, error: { code: 'unavailable' } });
+  assert.equal(await save({ token: 'new-value' }), 'secretFailed');
+  assert.equal(calls.length, 0);
+  assert.deepEqual([...secrets.keys()], [ref]);
+});
+
+test('credential cleanup errors distinguish an accepted save from a rejected one', async () => {
+  for (const accepted of [true, false]) {
+    const { credentials, save, secrets } = services(accepted);
+    credentials.unset = async () => ({ ok: false });
+    assert.equal(await save({ token: 'new-value' }), accepted ? 'cleanupFailed' : 'rollbackFailed');
+    assert.equal(secrets.size, 2);
+  }
+});
+
+test('an unconfirmed settings response never discards a potentially active credential', async () => {
+  for (const refreshed of [true, false]) {
+    const { form, save, secrets } = services();
+    form.mutate = async ops => {
+      const value = Object.fromEntries(ops.map(op => [op.path[0], op.value]));
+      form.getSnapshot = () => ({ status: 'ready', ...base, ...(refreshed ? { revision: base.revision + 1, value } : {}) });
+      return false;
+    };
+    assert.equal(await save({ token: 'new-value' }), 'saveFailed');
+    assert.equal(secrets.size, 2);
+  }
+});
 
 test('changing only a timeout keeps the credential; replacing a token never sends it to settings', async () => {
   const { save, calls, secrets } = services();

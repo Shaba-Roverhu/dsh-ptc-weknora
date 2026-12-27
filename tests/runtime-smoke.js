@@ -6,8 +6,30 @@ import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import * as flow from '../index.js';
 import * as settings from '../settings.js';
+import manifest from '../package.json' with { type: 'json' };
 const require = createRequire(path.join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const load = name => import(pathToFileURL(require.resolve(name)).href);
+
+// Check admission and the actual YAML before mounting the PTC fixture. Importing
+// flow directly would miss both engine refusals and missing preset dependencies.
+const { evaluatePluginCompatibility, getDshRuntimeVersion, loadOverlayPatches } = await load('@deepseek-ai/dsh-app-boot');
+const { interpolate } = await load('@deepseek-ai/cordis-plugin-loader');
+const dsh = getDshRuntimeVersion();
+assert.equal(evaluatePluginCompatibility(manifest), undefined);
+const local = loadOverlayPatches('smoke', path.resolve(import.meta.dirname, '..', manifest.dsh.bundle.patch));
+const { plugins } = local[0].insert.find(row => row.id === 'preset-ptc-weknora').config;
+const web = path.dirname(require.resolve('@deepseek-ai/dsh-web-app/package.json'));
+const official = loadOverlayPatches('smoke', path.join(web, 'presets/ptc.patch.yml'))[0].insert[0].config.plugins;
+const progress = plugins.find(row => row.id === 'progress-updates');
+const baseUrl = pathToFileURL(path.join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+const useProgress = !interpolate({ baseUrl }, progress.disabled);
+assert.equal(useProgress, official.some(row => row.name === progress.name));
+assert.equal(plugins.filter(row => row.name === manifest.name + '/flow').length, 1);
+assert.ok(!plugins.some(row => row.name === '@deepseek-ai/dsh-tool-registry-ptc'));
+for (const id of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork']) {
+  const row = plugins.find(item => item.id === id);
+  require.resolve(row.name);
+}
 const { default: SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt');
 const [{ Context, Service }, { default: Tools }, { default: Sessions }, { buildSessionHeader }, { SessionProjectionRegistry }, { default: PersistedSessionDataService }, { ToolStep }, { createUserMessage }, { initialState, applyEvent }] = await Promise.all([
   load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-session-store'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-session-projection'), load('@deepseek-ai/dsh-session-data-persisted'), load('@deepseek-ai/dsh-tools/pipeline'), load('@deepseek-ai/dsh-llm'), import('../state.js'),
@@ -56,6 +78,7 @@ await ctx.plugin(PersistedSessionDataService);
 await ctx.plugin(Sessions);
 await ctx.plugin(SessionProjectionRegistry);
 await ctx.plugin(SystemPrompt);
+if (useProgress) await ctx.plugin(await load(progress.name));
 await ctx.plugin(Tools);
 ctx.on('session/flush', () => { flushCount++; });
 const genericOutput = { schema: {}, render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] };
@@ -169,6 +192,7 @@ try {
   session.append([['turn/start', { turn }]]);
   appendUser(session, createUserMessage({ content: '你好，你是谁' }));
   const { prompt } = await capture(agent);
+  assert.equal(prompt.sections.some(s => s.name === 'behavior:progress-updates'), useProgress); checks++;
   const policy = prompt.sections.find(s => s.name === 'local:weknora-policy').text;
   assert.match(policy, /默认静默/);
   assert.match(policy, /纯问候.*不启动知识任务/);
@@ -738,5 +762,5 @@ try {
   intercept = undefined;
   assert.equal((await status()).currentInputAcknowledged, false);
   assert.equal((await run('bash', {})).isError, true); checks++;
-  console.log(JSON.stringify({ runtime: process.versions.electron, checks, remoteWrites, documentCount: docs.size, fixtureOnly: true, realNetworkCalls: 0 }));
+  console.log(JSON.stringify({ dsh, useProgress, runtime: process.versions.electron, checks, remoteWrites, documentCount: docs.size, fixtureOnly: true, realNetworkCalls: 0 }));
 } finally { await ctx.fiber.dispose(); }

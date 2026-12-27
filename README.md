@@ -2,7 +2,7 @@
 
 [![npm 版本](https://img.shields.io/npm/v/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![npm 每月下载量](https://img.shields.io/npm/dm/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**v0.2.13** · 在 DeepSeek Harness（DSH）中新增独立的「PTC 知识增强」模式，不替换原有 PTC 或默认模式。处理任务时先查 WeKnora、核对原文，再把经验证且值得复用的结论查重写回。只读、评审和计划任务不写库。
+**v0.2.14** · 在 DeepSeek Harness（DSH）中新增独立的「PTC 知识增强」模式，不替换原有 PTC 或默认模式。处理任务时先查 WeKnora、核对原文，再把经验证且值得复用的结论查重写回。只读、评审和计划任务不写库。
 
 ## 安装与配置
 
@@ -29,7 +29,7 @@
 
 ## 开发与维护
 
-DSH 兼容范围 `^0.3.0-rc.1`，运行时测试版本 `0.3.0-rc.5`。详见[知识流程与维护参考](docs/knowledge-flow.md)。
+DSH 兼容范围 `^0.3.0-rc.1 || ^0.4.0-rc.1`，已在 `0.3.0-rc.5` 和 `0.4.0-rc.1` 上测试。详见[知识流程与维护参考](docs/knowledge-flow.md)。
 
 ```sh
 node --test tests/*.test.js
