@@ -1,4 +1,4 @@
-import path from 'node:path';
+import { posix, win32 } from 'node:path';
 import { createHash } from 'node:crypto';
 
 // No filesystem access belongs here: the caller supplies the only read capability.
@@ -97,13 +97,26 @@ function unknown(cwd, reason) {
   return { id: null, name: null, root: cwd, source: 'unknown', needsConfirmation: true, reason };
 }
 
+// The filesystem adapter may serve POSIX paths on a Windows host (and vice versa).
+function pathFor(value) {
+  return posix.isAbsolute(value) ? posix : win32;
+}
+
+export function resolveProjectPath(cwd, input) {
+  return pathFor(cwd).resolve(cwd, input);
+}
+
 function absolutePath(value, { canonicalOnly = false } = {}) {
-  if (typeof value !== 'string' || !value || UNSAFE_TEXT.test(value) || !path.isAbsolute(value)) return null;
-  if (canonicalOnly && value.split(path.sep).includes('..')) return null;
+  if (typeof value !== 'string' || !value || UNSAFE_TEXT.test(value)) return null;
+  const path = pathFor(value);
+  if (!path.isAbsolute(value)) return null;
+  if (canonicalOnly && value.split(path === win32 ? /[\\/]/ : '/').includes('..')) return null;
   return path.resolve(value);
 }
 
 function isAncestor(root, cwd) {
+  const path = pathFor(cwd);
+  if (path !== pathFor(root)) return false;
   const relative = path.relative(root, cwd);
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
@@ -114,13 +127,17 @@ function mappedIdentity(cwd, mapping) {
   const root = own(mapping, 'root') ? absolutePath(mapping.root, { canonicalOnly: true }) : cwd;
   if (!root || !isAncestor(root, cwd)) return unknown(cwd, 'invalid-mapping-root');
   if (own(mapping, 'id')) {
+    // Keep existing local IDs (and their hashed segments) byte-for-byte. Only
+    // accept path separators in generated IDs bound to this validated root.
+    const segment = safeSegment(mapping.name);
+    const generated = mapping.id === `local:${root}` || (segment && mapping.id === `confirmed:${root}:${segment}`);
     if (typeof mapping.id !== 'string' || !mapping.id.trim() || mapping.id.length > 1024
-      || UNSAFE_TEXT.test(mapping.id) || /[\\?#]/u.test(mapping.id)
+      || UNSAFE_TEXT.test(mapping.id) || (!generated && /[\\?#]/u.test(mapping.id))
       || mapping.id.split('/').some((part) => part === '.' || part === '..')
       || /:\/\/[^/]*@/u.test(mapping.id)) return unknown(cwd, 'invalid-mapping-id');
   }
   const label = own(mapping, 'name') ? mapping.name
-    : own(mapping, 'id') ? mapping.id.replace(/[/:]+/g, '-') : path.basename(root);
+    : own(mapping, 'id') ? mapping.id.replace(/[/:]+/g, '-') : pathFor(root).basename(root);
   const name = safeSegment(label);
   if (!name) return unknown(cwd, 'invalid-mapping-name');
   const pathSegment = own(mapping, 'pathSegment') ? mapping.pathSegment : name;
@@ -246,6 +263,7 @@ function declarationIdentity(root, displayName, source) {
 export async function identifyProject({ cwd, readText, mappings = {} }) {
   const target = absolutePath(cwd);
   if (!target) throw new TypeError('cwd must be an absolute path without control characters');
+  const path = pathFor(target);
   if (typeof readText !== 'function') throw new TypeError('readText must be a function');
   if (!mappings || typeof mappings !== 'object' || Array.isArray(mappings)) throw new TypeError('mappings must be an object');
   if (own(mappings, target)) return mappedIdentity(target, mappings[target]);

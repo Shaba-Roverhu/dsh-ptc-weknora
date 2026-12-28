@@ -310,40 +310,85 @@ async function invoke(call, name, args) {
   return decodeMcp(await call(name, args));
 }
 
+// A remote error code or message cannot prove a mutation stayed local.
+export class NotDispatchedError extends Error {}
+
+async function writeDocument(call, entry, id, state = entry) {
+  const { title, body: content } = state;
+  let attempted = true;
+  try {
+    return id
+      ? await invoke(call, 'update_document', { knowledge_id: id, title, content, publish: true })
+      : await invoke(call, 'add_document', { knowledge_base_id: entry.kbId, title, content, publish: true });
+  } catch (error) {
+    if (error instanceof NotDispatchedError) attempted = false;
+    throw error;
+  } finally {
+    state.writeAttempted = attempted;
+    state.unknown = attempted;
+    if (state === entry) entry.primaryWriteState = attempted ? 'unknown' : 'not-attempted';
+  }
+}
+
+function listingPage(layers, page, kbId, prior) {
+  const meta = { total: prior?.total, page_size: prior?.page_size };
+  for (const layer of layers) {
+    if (layer?.knowledge_base_id != null && layer.knowledge_base_id !== kbId) {
+      throw fault('INCOMPLETE_LIST', 'Listing belongs to another base');
+    }
+    if (!object(layer)) continue;
+    for (const key of ['page', 'total', 'page_size', 'has_more', 'next_page']) {
+      if (!own(layer, key)) continue;
+      let value = layer[key];
+      if (key !== 'has_more' && typeof value === 'string' && /^[0-9]+$/.test(value)) value = Number(value);
+      const valid = key === 'has_more' ? typeof value === 'boolean'
+        : key === 'next_page' ? value === null || value === page + 1
+        : Number.isSafeInteger(value) && value >= (key === 'total' ? 0 : 1);
+      if (!valid || (key === 'page' && value !== page) || (meta[key] !== undefined && meta[key] !== value)) {
+        throw fault('INCOMPLETE_LIST', `Invalid or conflicting listing field: ${key}`);
+      }
+      meta[key] = value;
+    }
+  }
+  return meta;
+}
+
 export async function listByTitle(call, kbId, title, wantedId) {
   const documents = [];
   const seen = new Set();
+  let meta, promisedNext = false;
   for (let page = 1; page <= 100; page += 1) {
     const wrappers = [];
     const result = unwrap(await invoke(call, 'list_documents', {
       knowledge_base_id: kbId, keyword: title, page, page_size: 100,
     }), wrappers);
-    if ([...wrappers, result].some(p => (p?.knowledge_base_id != null && p.knowledge_base_id !== kbId) || (p?.page != null && p.page !== page))) {
-      throw fault('INCOMPLETE_LIST', 'Listing belongs to another base or page');
+    meta = listingPage([...wrappers, result], page, kbId, meta);
+    const rows = Array.isArray(result) ? result : result?.documents ?? result?.data;
+    if (!Array.isArray(rows) || rows.length > (meta.page_size ?? 100)) {
+      throw fault('INCOMPLETE_LIST', 'Invalid document listing or page size');
     }
-    const rows = Array.isArray(result) ? result : result?.documents;
-    if (!Array.isArray(rows)) throw fault('INCOMPLETE_LIST', 'list_documents did not return a documents array');
-    let added = 0;
     for (const row of rows) {
       const id = row?.id ?? row?.knowledge_id;
       if (typeof id !== 'string' || !id.trim() || typeof row.title !== 'string' || (row.knowledge_id != null && row.knowledge_id !== id)
         || [row.knowledge_base_id, row.knowledge_base?.id].some(v => v != null && v !== kbId)) {
         throw fault('INCOMPLETE_LIST', 'Document listing is missing identity or title, or outside the requested base');
       }
-      if (wantedId && id === wantedId) return [{ ...row, id }];
-      if (!seen.has(String(id))) {
-        seen.add(String(id));
-        documents.push({ ...row, id: String(id) });
-        added += 1;
-      }
+      if (seen.has(id)) throw fault('INCOMPLETE_LIST', 'Document pagination repeated an identity');
+      seen.add(id);
+      documents.push({ ...row, id });
     }
-    const total = result?.total == null ? NaN : Number(result.total);
-    if (Number.isFinite(total) && total >= 0) {
-      if (documents.length > total) throw fault('INCOMPLETE_LIST', 'Document listing exceeds the reported total');
-      if (documents.length === total) return documents;
-      if (!added) throw fault('INCOMPLETE_LIST', 'Document pagination stopped before total was reached');
-    } else if (rows.length < 100) return documents;
-    if (!added) throw fault('INCOMPLETE_LIST', 'Document pagination did not advance');
+    const { total, has_more, next_page } = meta;
+    const more = [has_more, next_page === undefined ? undefined : next_page !== null,
+      total === undefined ? undefined : documents.length < total].filter(value => value !== undefined);
+    if ((total !== undefined && documents.length > total) || more.some(value => value !== more[0])
+      || (!rows.length && (promisedNext || more[0]))) {
+      throw fault('INCOMPLETE_LIST', 'Document pagination is inconsistent or stopped early');
+    }
+    if (wantedId && seen.has(wantedId)) return documents.filter(row => row.id === wantedId);
+    // A server may cap page size without reporting it. Probe until an empty
+    // page unless explicit metadata proves the listing is complete.
+    if (!rows.length || more[0] === false) return documents;
+    promisedNext = more[0] === true;
   }
   throw fault('INCOMPLETE_LIST', 'Document listing exceeded the safe pagination limit');
 }
@@ -761,11 +806,7 @@ async function syncProject(call, entry) {
     if (state.body && !document && state.previousHash !== null) throw fault('CONFLICT', 'Previously existing project index is no longer visible');
     Object.assign(state, composed);
     state.documentId = id;
-    state.unknown = true;
-    state.writeAttempted = true;
-    const response = id
-      ? await invoke(call, 'update_document', { knowledge_id: id, title, content: state.body, publish: true })
-      : await invoke(call, 'add_document', { knowledge_base_id: entry.kbId, title, content: state.body, publish: true });
+    const response = await writeDocument(call, entry, id, state);
     state.documentId = id ?? resultId(response);
     const verified = await verifyAfterWrite(call, entry.kbId, title, state);
     state.documentId = verified.id;
@@ -840,12 +881,7 @@ export async function commitEntry(call, input) {
       } else if (entry.previousHash !== null || entry.existingId) {
         throw fault('CONFLICT', 'The prepared existing document is unavailable');
       }
-      entry.primaryWriteState = 'unknown';
-      entry.unknown = true;
-      entry.writeAttempted = true;
-      const response = id
-        ? await invoke(call, 'update_document', { knowledge_id: id, title: entry.title, content: entry.body, publish: true })
-        : await invoke(call, 'add_document', { knowledge_base_id: entry.kbId, title: entry.title, content: entry.body, publish: true });
+      const response = await writeDocument(call, entry, id);
       entry.documentId = id ?? resultId(response);
       const verified = await verifyAfterWrite(call, entry.kbId, entry.title, entry);
       entry.currentBodyHash = digest(verified.document.body);

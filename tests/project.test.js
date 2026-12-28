@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { identifyProject, normalizeRemote, safeSegment } from '../project.js';
+import { identifyProject, identitySegment, normalizeRemote, safeSegment } from '../project.js';
 
 // Every read is served from memory. These tests never read real project files.
 function virtualFiles(entries = {}) {
   const files = new Map(Object.entries(entries));
   const reads = [];
   const readText = async (filename) => {
-    assert.ok(path.isAbsolute(filename), `read must be absolute: ${filename}`);
+    assert.ok(path.posix.isAbsolute(filename) || path.win32.isAbsolute(filename), `read must be absolute: ${filename}`);
     reads.push(filename);
     if (!files.has(filename)) throw Object.assign(new Error('not found'), { code: 'ENOENT' });
     const value = files.get(filename);
@@ -372,6 +372,28 @@ test('name-only, id-only and root-only mapping objects are supported', async () 
     assert.equal(result.name, name);
     assert.equal(result.id, id);
     assert.equal(result.root, root);
+  }
+});
+
+test('Windows mappings keep their exact generated IDs and segments across replay', async () => {
+  for (const root of ['C:\\work\\workspace', '\\\\host\\share\\workspace']) {
+    const name = 'lab';
+    for (const id of [`confirmed:${root}:${name}`, `local:${root}`]) {
+      const mapping = { root, id, name, pathSegment: identitySegment(name, id) };
+      const adapter = virtualFiles();
+      const result = await identifyProject({ cwd: root, mappings: { [root]: mapping }, ...adapter });
+      assert.equal(result.id, id);
+      assert.equal(result.pathSegment, mapping.pathSegment);
+      assert.deepEqual(adapter.reads, []);
+    }
+    for (const id of [`confirmed:${root}:other`, `local:${root}x`, 'a\\b']) {
+      const result = await identifyProject({ cwd: root, mappings: { [root]: { root, id, name } }, ...virtualFiles() });
+      assert.equal(result.reason, 'invalid-mapping-id');
+    }
+    const files = virtualFiles({ [path.win32.join(root, 'package.json')]: JSON.stringify({ name }) });
+    const local = await identifyProject({ cwd: path.win32.join(root, 'src'), ...files });
+    assert.equal(local.root, root);
+    assert.equal((await identifyProject({ cwd: root, mappings: { [root]: local }, ...files })).id, local.id);
   }
 });
 

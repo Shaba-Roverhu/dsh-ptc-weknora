@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { decodeMcp, prepareEntry, commitEntry } from '../repository.js';
+import { NotDispatchedError, decodeMcp, prepareEntry, commitEntry } from '../repository.js';
 
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const escape = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -382,6 +382,76 @@ test('search XML semantic matches are hints, not permission to overwrite unrelat
   assert.equal(result.status, 'written');
   assert.equal(api.docs.get('unrelated').body, 'unrelated original');
   assert.equal(api.writes()[0].name, 'add_document');
+});
+
+test('a locally rejected primary or index can retry its own step with the original receipt', async () => {
+  for (const rejectIndex of [false, true]) {
+    for (const existing of [false, true]) {
+      const api = memory(existing ? [{ id: 'old', title: sample().title, body: 'old text' }] : []);
+      const prepared = await prepareEntry(api.call, sample({ project }));
+      const rejected = await commitEntry(async (name, args) => {
+        if (['add_document', 'update_document'].includes(name) && args.title.endsWith('/项目索引') === rejectIndex) {
+          throw new NotDispatchedError('unavailable');
+        }
+        return api.call(name, args);
+      }, prepared);
+      assert.equal(rejected.status, 'pending');
+      assert.equal(rejected.primaryWriteState, rejectIndex ? 'verified' : 'not-attempted');
+      assert.equal(rejected.unknown, false);
+      assert.equal((rejectIndex ? rejected.projectIndex : rejected).writeAttempted, false);
+      assert.equal(api.writes().length, rejectIndex ? 1 : 0);
+      const retry = await commitEntry(api.call, JSON.parse(JSON.stringify(rejected)));
+      assert.equal(retry.projectIndex.verified, true);
+      assert.equal(retry.status, rejectIndex ? 'duplicate' : 'written');
+      assert.deepEqual(api.writes().map(row => row.name), [existing ? 'update_document' : 'add_document', 'add_document']);
+    }
+  }
+});
+
+test('a remote error cannot claim a mutation was not dispatched', async () => {
+  const api = memory([], { before(name) {
+    if (name === 'add_document') throw Object.assign(new Error('not sent'), { code: 'NOT_DISPATCHED' });
+  } });
+  const first = await commitEntry(api.call, await prepareEntry(api.call, sample()));
+  assert.equal(first.unknown, true);
+  assert.equal((await commitEntry(api.call, first)).error.code, 'UNKNOWN_WRITE');
+  assert.equal(api.writes().length, 1);
+});
+
+test('outer pagination and unadvertised server caps cannot hide an exact title', async () => {
+  const { title } = sample();
+  for (const fields of [page => ({ total: 2 }), page => ({ has_more: page < 2 }),
+    page => ({ next_page: page === 1 ? 2 : null }), () => ({ page_size: 1 }), () => ({})]) {
+    const api = memory([{ id: 'near', title: title + ' draft', body: 'near' }, { id: 'old', title, body: 'old' }], {
+      pageSize: 1, after(name, { page }, value) {
+        if (name === 'list_documents') return { page, ...fields(page), data: { documents: value.documents } };
+      },
+    });
+    const receipt = await prepareEntry(api.call, sample());
+    assert.equal(receipt.existingId, 'old');
+    assert.equal((await commitEntry(api.call, receipt)).status, 'written');
+    assert.deepEqual(api.writes().map(row => row.name), ['update_document']);
+  }
+});
+
+test('inconsistent, truncated and non-advancing listings never authorize an add', async () => {
+  const documents = [{ id: 'n', title: 'other' }];
+  for (const pages of [
+    [{ total: 2, data: { total: 1, documents } }], [{ total: -1, documents }],
+    [{ page_size: 0, documents }], [{ total: 2, has_more: false, documents }],
+    [{ next_page: 3, documents }], [{ has_more: true, next_page: null, documents }],
+    [{ total: 2, documents }, { documents: [] }], [{ documents }, { documents }],
+    [{ has_more: true, documents }, { documents: [], has_more: false }],
+    [{ total: 2, documents }, { total: 1, documents: [] }], [{ has_more: 'false', documents }],
+  ]) {
+    const api = memory();
+    const receipt = await prepareEntry(api.call, sample());
+    api.options.before = (name, { page }) => name === 'list_documents' ? pages[page - 1] : undefined;
+    const result = await commitEntry(api.call, receipt);
+    assert.equal(result.error?.code, 'INCOMPLETE_LIST', JSON.stringify(pages));
+    assert.equal(result.unknown, false);
+    assert.equal(api.writes().length, 0);
+  }
 });
 
 test('list pagination checks later exact matches before deciding to add', async () => {

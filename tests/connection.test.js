@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectionOptions, DEFAULT_TARGET } from '../connection.js';
+import { connectionOptions, connectionIssue, DEFAULT_TARGET } from '../connection.js';
 import { gateReason, initialState, MCP_PREFIX } from '../state.js';
 
 const credentialRef = `PTC_WEKNORA_${'c'.repeat(32)}`;
@@ -27,6 +27,15 @@ test('direct mode supplies only credential templates to DSH, with a separate sco
   assert.doesNotMatch(target, /example|one/);
   assert.equal(target, connectionOptions({ ...config, timeoutMs: 23000 }).target);
   assert.notEqual(target, connectionOptions({ ...config, url: config.url + '/two' }).target);
+});
+
+test('direct diagnostics classify connection states without exposing remote error text', () => {
+  for (const [state, pattern] of [['waiting-credentials', /凭据缺失/], ['reconnecting', /超时.*重连/], ['failed', /超时/], ['connected', /未同步/]]) {
+    const handle = { current: () => ({ state, toolCount: 0, lastError: `Timeout ${config.url} ${credentialRef}` }) };
+    const issue = connectionIssue({ ...connectionOptions(config), handle });
+    assert.match(issue, pattern);
+    assert.doesNotMatch(issue, /example|PTC_WEKNORA/);
+  }
 });
 
 test('reject credentials in endpoints, substitution attempts and foreign references', () => {

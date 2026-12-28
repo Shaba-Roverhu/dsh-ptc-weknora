@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { runtimeImport } from './runtime.js';
-import { connect, DEFAULT_TARGET, DIRECT_PREFIX } from './connection.js';
-import path from 'node:path';
+import { connect, connectionIssue, DEFAULT_TARGET, DIRECT_PREFIX } from './connection.js';
 import { initialState, applyEvent, currentTask, pendingEntries, gateReason, workflowHint, retrievalBlocker, summarize, taskGate, unreadHits, needsReading, readTargets, MCP_PREFIX, READ_NAMES, WRITE_NAMES } from './state.js';
-import { identifyProject, identitySegment, safeSegment } from './project.js';
-import { decodeMcp, prepareEntry, commitEntry, knowledgeIdentity, searchRows, listByTitle } from './repository.js';
+import { identifyProject, resolveProjectPath, identitySegment, safeSegment } from './project.js';
+import { NotDispatchedError, decodeMcp, prepareEntry, commitEntry, knowledgeIdentity, searchRows, listByTitle } from './repository.js';
 import { isPrivateBase, pageProgress, requestedScope, resolveBase, validCatalog } from './evidence.js';
 
 export const name = 'ptc-weknora-flow';
@@ -71,7 +70,7 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
     } });
   }
   const projection = await ctx.sessionProjections.register({
-    key: 'local.ptc-weknora.v1', stateVersion: 2,
+    key: 'local.ptc-weknora.v1', stateVersion: 3,
     stateSchema: z.object({ version: z.literal(1), sessionId: z.string(), child: z.boolean(), userSeq: z.number(), turn: z.number(), planActive: z.boolean(), activeId: z.string().nullable(), tasks: z.record(z.string(), z.unknown()), entries: z.record(z.string(), z.unknown()), mappings: z.record(z.string(), z.unknown()), calls: z.record(z.string(), z.string()) }),
     init: header => initialState(header), apply: applyEvent,
   });
@@ -91,10 +90,12 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
       if (selected.error) throw new Error(selected.error);
       if (!name.startsWith(selected.prefix)) throw new Error(changed);
       const current = ptc.bindings(agent).find(tool => tool.name === name);
-      if (!current || (selected.client && !selected.handle?.registers(current)) || (step !== undefined && (
-        step.agent !== agent || !ptc.declaredBy(step) || !ptc.bindings(agent, step).includes(current)
-      ))) {
-        throw new Error(`WeKnora 工具不可用：${name.slice(selected.prefix.length)}。请检查插件中的 MCP 连接和权限。`);
+      const missing = `WeKnora 工具不可用：${name.slice(selected.prefix.length)}。`;
+      if (!current || (selected.client && !selected.handle?.registers(current))) {
+        throw new Error(missing + connectionIssue(selected));
+      }
+      if (step !== undefined && (step.agent !== agent || !ptc.declaredBy(step) || !ptc.bindings(agent, step).includes(current))) {
+        throw new Error(missing + '当前步骤未声明此工具，请在新步骤重试。');
       }
       return current;
     },
@@ -126,7 +127,7 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
       return '请使用插件当前选择的 WeKnora 连接。';
     }
     if (active && selected.error) return selected.error;
-    if (active && selected.client && !selected.handle?.registers(exec.definition)) return 'WeKnora 直连服务未就绪，请检查插件配置。';
+    if (active && selected.client && !selected.handle?.registers(exec.definition)) return connectionIssue(selected);
     if (task && !internalRead && !sameTarget(task) && (active || exec.name === 'knowledge_read' || exec.name === 'knowledge_writeback'
       || (exec.name === 'knowledge_task' && exec.arguments?.action !== 'begin'))) return changed;
     if (task && !internalRead && task.cwd !== ctx.workingDirectory.get(exec.agent.session)
@@ -154,7 +155,7 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
     try { return await operation(); }
     finally { release(); if (locks.get(key) === tail) locks.delete(key); }
   }
-  async function callMcp(exec, rawName, args) {
+  async function callMcp(exec, rawName, args, beforeDispatch) {
     const agent = requireAgent(exec);
     if (!READ_NAMES.has(rawName) && !WRITE_NAMES.has(rawName)) throw new Error('未识别的 WeKnora 动作。');
     enterInternalRead(exec.token);
@@ -176,6 +177,7 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
         parent: { token: exec.token, host: exec.host },
         signal: exec.signal,
       });
+      if (prepared.kind === 'dispatch') beforeDispatch?.();
       const settled = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared;
       const result = await pipeline.complete(prepared.exec, settled);
       agent.session.append([['tool/ptc-dispatch', { rootCallId: exec.rootCallId, parentCallId: exec.callId, subCallId: callId, name: publicName, arguments: args, isError: result.isError, content: result.content, ...(result.meta === undefined ? {} : { meta: result.meta }) }]]);
@@ -184,11 +186,12 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
         exec.deferContext(context);
       }
       if (result.isError) throw new Error(result.error.message);
+      if (beforeDispatch && prepared.kind !== 'dispatch') throw new Error('未派发 WeKnora 写入。');
       return result.value;
     } finally { leaveInternalRead(exec.token); }
   }
   async function detect(agent, projectPath, signal) {
-    const cwd = projectPath ? path.resolve(ctx.workingDirectory.get(agent.session), projectPath) : ctx.workingDirectory.get(agent.session);
+    const cwd = projectPath ? resolveProjectPath(ctx.workingDirectory.get(agent.session), projectPath) : ctx.workingDirectory.get(agent.session);
     return identifyProject({ cwd, mappings: stateOf(agent).mappings, readText: async file => {
       const target = await ctx.fs.resolve(file, { cwd, signal });
       const info = await ctx.fs.stat(target, signal);
@@ -396,11 +399,15 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
       if (args.action !== 'begin') {
         if (!old) throw new Error('没有可复用的任务，请begin。');
         if (!sameTarget(old)) throw new Error(changed);
-        if (cwd !== old.cwd || (args.projectPath && ![old.targetPath, old.project?.root].includes(path.resolve(cwd, args.projectPath)))) throw new Error('目标项目或工作目录已改变，请重新begin并识别项目。');
+        if (cwd !== old.cwd || (args.projectPath && ![old.targetPath, old.project?.root].includes(resolveProjectPath(cwd, args.projectPath)))) throw new Error('目标项目或工作目录已改变，请重新begin并识别项目。');
       }
       if (args.action === 'finish') {
         if (scope) throw new Error('finish 不接受知识库范围。');
-        const task = readyTask(agent, { allowOffline: args.outcome === 'pending' }), pending = pendingEntries(state, task.id);
+        // A child can report a failed lookup, not grant itself offline access.
+        const reportFailure = state.child && args.outcome === 'pending' && (old.retrieval === 'failed'
+          || (old.retrieval === 'selection_required' && old.attemptedBases?.length));
+        const task = reportFailure ? liveTask(agent) : readyTask(agent, { allowOffline: args.outcome === 'pending' });
+        const pending = pendingEntries(state, task.id);
         if (!['complete', 'none', 'pending'].includes(args.outcome)) throw new Error('finish需要outcome。');
         if (args.outcome !== 'complete' && !args.reason?.trim()) throw new Error('none/pending需要具体理由。');
         if (pending.length && args.outcome !== 'pending') throw new Error('仍有待写回条目；请补写或以pending记录原因。');
@@ -456,7 +463,7 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
         id: begin ? randomUUID() : old.id, sessionId: state.sessionId, topic: begin ? question : old.topic,
         targetId: connection().target,
         lastQuestion: question, retrievalHistory: history.slice(-20), cwd, project,
-        targetPath: begin ? path.resolve(cwd, args.projectPath ?? '.') : old.targetPath ?? old.project?.root ?? cwd,
+        targetPath: begin ? resolveProjectPath(cwd, args.projectPath ?? '.') : old.targetPath ?? old.project?.root ?? cwd,
         ...common, mode: exact ? 'keyword' : 'hybrid', searchLimit: limit, selection,
         searchedBases: [], queries: [], ...result, hits, currentHitCount: result.retrieval === 'ready' ? result.hits.length : null,
         readIds: begin ? [] : old.readIds ?? [],
@@ -541,10 +548,22 @@ export async function applyRuntime(ctx, { ptc, ToolExecutionPipeline, z, validat
       if (agent.session.header.origin === 'subagent' || isPlan(agent)) throw new Error('子智能体或计划模式不得写库。');
       const task = readyTask(agent);
       if (task.planOnly) throw new Error('当前为只读任务。');
-      const call = (raw, input) => {
-        exec.signal.throwIfAborted();
-        if (WRITE_NAMES.has(raw)) assertCurrent(agent, task);
-        return callMcp(exec, raw, input);
+      const call = async (raw, input) => {
+        let dispatched = false;
+        const writing = WRITE_NAMES.has(raw);
+        try {
+          exec.signal.throwIfAborted();
+          if (!writing) return await callMcp(exec, raw, input);
+          assertCurrent(agent, task);
+          return await callMcp(exec, raw, input, () => {
+            exec.signal.throwIfAborted();
+            assertCurrent(agent, task);
+            dispatched = true;
+          });
+        } catch (error) {
+          if (writing && !dispatched) throw new NotDispatchedError(publicError(error), { cause: error });
+          throw error;
+        }
       };
       if (args.action === 'delete') {
         if (!args.knowledgeId?.trim() || !args.reason?.trim()) throw new Error('删除必须给出文档id和可核对理由。');

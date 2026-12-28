@@ -1,11 +1,13 @@
 import { isPrivateBase, resolveBase } from './evidence.js';
+import { DEFAULT_TARGET } from './connection.js';
 
 // Pure, replayable session state. Only our own successful lifecycle results carry records.
 export const FLOW_VERSION = 1;
 export const FLOW_TOOLS = new Set(['knowledge_task', 'knowledge_writeback', 'knowledge_read']);
 export const MCP_PREFIX = 'mcp__weknora-zcode__';
 export const WRITE_NAMES = new Set(['add_document', 'update_document', 'delete_document']);
-const PREPARATION = new Set(['run_code', 'knowledge_task', 'knowledge_status', 'knowledge_writeback', 'ask_user_question', 'skill', 'cordis_inspect_list', 'cordis_inspect_query', 'working_directory', 'list_agents', 'send_message', 'job_list', 'job_output', 'job_kill', 'get_goal']);
+const PROGRESS_READS = ['timeline_read', 'timeline_pull', 'team_task_get', 'team_task_list'];
+const PREPARATION = new Set([...PROGRESS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_writeback', 'ask_user_question', 'skill', 'cordis_inspect_list', 'cordis_inspect_query', 'working_directory', 'list_agents', 'send_message', 'job_list', 'job_output', 'job_kill', 'get_goal']);
 export const READ_NAMES = new Set(['list_knowledge_bases', 'list_documents', 'search_knowledge', 'grep_chunks', 'read_document', 'ask', 'wiki_index', 'wiki_search', 'wiki_read_page']);
 // Both are read-only in plan mode; document reads still need a live scope.
 export const LOCAL_READ_TOOLS = new Set(['knowledge_status', 'knowledge_read']);
@@ -14,7 +16,7 @@ function isIdentityRead(exec) {
   const p = String(exec.arguments?.file_path ?? '').replaceAll('\\\\', '/');
   return /(?:^|\/)(?:AGENTS(?:\.local)?\.md|CLAUDE(?:\.local)?\.md|SKILL\.md|package\.json|pyproject\.toml|Cargo\.toml)$/.test(p) || /\/\.git\/(?:config|commondir)$/.test(p);
 }
-const PLAN_READS = new Set(['run_code', 'knowledge_task', 'knowledge_status', 'knowledge_read', 'ask_user_question', 'skill', 'read', 'glob', 'grep', 'read_image', 'working_directory', 'cordis_inspect_list', 'cordis_inspect_query', 'web_search', 'web_fetch', 'exit_plan_mode', 'list_agents', 'send_message', 'get_goal', 'job_list', 'job_output', 'job_kill']);
+const PLAN_READS = new Set([...PROGRESS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_read', 'ask_user_question', 'skill', 'read', 'glob', 'grep', 'read_image', 'working_directory', 'cordis_inspect_list', 'cordis_inspect_query', 'web_search', 'web_fetch', 'exit_plan_mode', 'list_agents', 'send_message', 'get_goal', 'job_list', 'job_output', 'job_kill']);
 export function initialState(header = {}) {
   return { version: 1, sessionId: String(header.id ?? ''), child: header.origin === 'subagent', userSeq: -1, turn: 0, planActive: false, activeId: null, tasks: {}, entries: {}, mappings: {}, calls: {} };
 }
@@ -72,8 +74,12 @@ export function applyEvent(state, event) {
     };
     updated.evidenceSeen = updated.readIds.length > 0;
     updated.needsEvidence = needsReading(updated);
-    const entries = Object.fromEntries(Object.entries(state.entries).map(([id, entry]) => [id,
-      entry.documentId === knowledgeId && entry.kbId === kbId ? { ...entry, status: 'deleted', searchable: false } : entry]));
+    const entries = Object.fromEntries(Object.entries(state.entries).map(([id, entry]) => {
+      const owner = state.tasks[entry.taskId];
+      const sameTarget = owner && (owner.targetId ?? DEFAULT_TARGET) === (task.targetId ?? DEFAULT_TARGET);
+      return [id, sameTarget && entry.documentId === knowledgeId && entry.kbId === kbId
+        ? { ...entry, status: 'deleted', searchable: false } : entry];
+    }));
     return { ...state, entries, tasks: { ...state.tasks, [task.id]: updated } };
   }
   if (record.type === 'read') {
@@ -154,7 +160,7 @@ export function gateReason(exec, state, { internalWrite = false, internalRead = 
   const name = exec.name;
   const task = currentTask(state);
   const raw = name.startsWith(mcpPrefix) ? name.slice(mcpPrefix.length) : null;
-  const planning = planActive || state.planActive || task?.planOnly === true;
+  const planning = planActive || state.planActive || (task?.planOnly === true && !task.closed);
   if (raw && WRITE_NAMES.has(raw)) {
     if (state.child) return '子智能体不得写回知识库；将候选知识和证据交给主智能体。';
     if (planning) return '当前仅设计/计划，禁止知识库写入或删除。';

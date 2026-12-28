@@ -129,6 +129,37 @@ test('automatic project detection never persists as manual confirmation', () => 
   const state = applyEvent(ready({ project }), record('entry', { entry: { id: 'e', taskId: 't', project } }));
   assert.deepEqual(state.mappings, {});
 });
+test('delete matches receipt target, base and document, including legacy default targets', () => {
+  let state = ready({ targetId: 'http:first' });
+  state = applyEvent(state, record('task', { task: task({ id: 'b', targetId: 'http:second' }) }));
+  state = applyEvent(state, record('task', { task: task({ id: 'legacy' }) }));
+  state = applyEvent(state, record('task', { task: task({ id: 'default', targetId: 'weknora-zcode' }) }));
+  for (const taskId of ['t', 'b', 'legacy']) {
+    const entry = { id: taskId, taskId, documentId: 'd', kbId: 'c', status: taskId === 'b' ? 'written' : 'pending' };
+    state = applyEvent(state, record('entry', { entry }));
+  }
+  const remove = taskId => record('delete', { taskId, knowledgeId: 'd', kbId: 'c' });
+  state = applyEvent(state, remove('b'));
+  assert.equal(state.entries.b.status, 'deleted');
+  assert.equal(state.entries.t.status, 'pending');
+  assert.equal(state.entries.legacy.status, 'pending');
+  state = applyEvent(state, remove('default'));
+  assert.equal(state.entries.legacy.status, 'deleted');
+  assert.deepEqual(pendingEntries(state).map(entry => entry.id), ['t']);
+});
+test('progress queries are read-only; ending a read-only task does not end native planning', () => {
+  const open = ready({ planOnly: true, retrieval: 'failed' });
+  const closed = ready({ planOnly: true, closed: true });
+  for (const name of ['timeline_read', 'timeline_pull', 'team_task_get', 'team_task_list']) {
+    assert.equal(gateReason({ name }, open), undefined);
+    assert.equal(gateReason({ name }, closed, { planActive: true }), undefined);
+  }
+  for (const name of ['timeline_tasks', 'team_task_update', 'write']) {
+    assert.match(gateReason({ name }, open), /计划模式/);
+    assert.match(gateReason({ name }, closed), /begin/);
+    assert.match(gateReason({ name }, closed, { planActive: true }), /计划模式/);
+  }
+});
 test('confirmed deletion revokes the read receipt and supersedes a written status', () => {
   const data = { knowledgeId: 'x', kbId: 'c', title: 'sample', reason: 'duplicate', taskId: 't' };
   let state = ready({ readIds: ['x'], readProgress: { x: null }, readBases: { x: 'c' }, hits: [{ knowledge_id: 'x' }], evidenceSeen: true });

@@ -130,7 +130,9 @@ const catalogName = 'mcp__weknora-zcode__list_knowledge_bases';
 let catalogCalls = 0;
 const registerCatalog = () => register(catalogName, async args => { catalogCalls++; return remote('list_knowledge_bases', args); });
 let removeCatalog = registerCatalog();
-for (const raw of ['search_knowledge', 'grep_chunks', 'list_documents', 'read_document', 'add_document', 'update_document', 'delete_document']) register('mcp__weknora-zcode__' + raw, async args => remote(raw, args));
+const registerAdd = () => register('mcp__weknora-zcode__add_document', async args => remote('add_document', args));
+const removeAdd = registerAdd();
+for (const raw of ['search_knowledge', 'grep_chunks', 'list_documents', 'read_document', 'update_document', 'delete_document']) register('mcp__weknora-zcode__' + raw, async args => remote(raw, args));
 register('bash', async () => 'fixture command only');
 const settingsFiber = ctx.plugin(settings);
 await settingsFiber.await();
@@ -362,7 +364,25 @@ try {
   assert.equal(steering, 0);
   assert.equal(calls.length, beforeStatus, 'a status query does not start retrieval');
   assert.equal(await hint(child), ''); checks++;
+  const childTask = args => run('knowledge_task', args, child);
+  const pendingReport = { action: 'finish', outcome: 'pending', reason: 'search failed; reported to parent' };
+  const childBegin = { action: 'begin', topic: 'delegated lookup', planOnly: true };
+  const beforeChild = questions.length;
+  assert.equal(success(await childTask(childBegin)).weknoraFlow.task.retrieval, 'failed');
+  for (const outcome of ['none', 'complete']) assert.equal((await childTask({ ...pendingReport, outcome })).isError, true);
+  assert.equal((await childTask({ ...pendingReport, reason: ' ' })).isError, true);
+  assert.equal(success(await childTask(pendingReport)).weknoraFlow.task.closed, true);
+  assert.equal((await run('bash', {}, child)).isError, true);
+  assert.equal((await childTask(pendingReport)).isError, true);
   offline = false;
+  assert.equal(success(await childTask(childBegin)).weknoraFlow.task.retrieval, 'selection_required');
+  assert.equal((await childTask(pendingReport)).isError, true, 'catalog alone is not a failed lookup');
+  intercept = raw => { if (raw === 'search_knowledge') throw new Error('fixture search unavailable'); };
+  const failure = success(await childTask({ action: 'continue', selectedBaseIds: ['infra'], reason: 'scoped' }));
+  intercept = undefined;
+  assert.deepEqual(failure.weknoraFlow.task.attemptedBases, ['infra']);
+  assert.equal(success(await childTask(pendingReport)).weknoraFlow.task.outcome, 'pending');
+  assert.equal(questions.length, beforeChild); checks++;
   appendUser(session, createUserMessage({ content: '继续原任务' }));
   const resumed = success(await run('knowledge_task', { action: 'continue' }));
   assert.equal(resumed.weknoraFlow.task.id, allowed.weknoraFlow.task.id);
@@ -667,6 +687,22 @@ try {
   }
   assert.equal([...docs.values()].filter(d => d.title === 'test/项目索引').length, 1); checks++;
 
+  const local = await write({ ...general, title: 'local rejection' });
+  const retryLocal = { action: 'commit', entryId: local.id };
+  const priorLocal = remoteWrites;
+  removeAdd();
+  const unsent = await write(retryLocal);
+  assert.equal(unsent.primaryWriteState, 'not-attempted');
+  assert.equal(unsent.unknown, false);
+  assert.match(unsent.error.message, /工具不可用/);
+  registerAdd();
+  const denyAdd = ctx.tools.guard(exec => exec.name === 'mcp__weknora-zcode__add_document' ? 'fixture denied before dispatch' : undefined);
+  assert.equal((await write(retryLocal)).writeAttempted, false);
+  denyAdd();
+  assert.equal(remoteWrites, priorLocal);
+  assert.equal((await write(retryLocal)).status, 'written');
+  assert.equal(remoteWrites, priorLocal + 1); checks++;
+
   // Drive the installed settings service with an in-memory profile entry. The
   // provider operates on a fresh fixture and never reads or writes a real profile.
   const { SettingsForms } = await load('@deepseek-ai/dsh-settings');
@@ -718,7 +754,15 @@ try {
   const credentialRef = 'PTC_WEKNORA_' + 'a'.repeat(32);
   const url = 'https://example.invalid/mcp/fixture';
   const requests = [];
-  const removeCredentials = ctx.provide('credentials', { resolve: async key => key === credentialRef ? { value: 'fixture-value' } : undefined });
+  let removeCredentials;
+  const provideCredentials = () => ctx.provide('credentials', { resolve: async key => key === credentialRef ? { value: 'fixture-value' } : undefined });
+  const watcher = [...ctx.registry.values()].find(runtime => runtime.name === 'weknoraCredentials');
+  async function settleCredentials() {
+    // Let Cordis deliver the service change before awaiting its activation.
+    await new Promise(resolve => setImmediate(resolve));
+    const [fiber] = watcher.fibers;
+    await fiber.await();
+  }
   globalThis.fetch = async (input, init) => {
     const req = new Request(input, init);
     if (req.method !== 'POST') return new Response(null, { status: 405 });
@@ -734,6 +778,11 @@ try {
   };
   try {
     await configure({ url, credentialRef, timeoutMs: 2000 });
+    const waiting = await lifecycle({ action: 'begin', topic: 'credentials not yet installed' });
+    assert.match(waiting.error, /等待 DSH 凭据服务/);
+    assert.equal(requests.length, 0);
+    removeCredentials = provideCredentials();
+    await settleCredentials();
     const direct = await lifecycle({ action: 'begin', topic: 'direct fixture' });
     assert.equal(direct.retrieval, 'selection_required', JSON.stringify([direct.error, requests]));
     assert.ok(requests.some(r => r.method === 'tools/call'));
@@ -743,13 +792,20 @@ try {
     const count = requests.length;
     assert.equal((await lifecycle({ action: 'begin', topic: 'another endpoint' })).retrieval, 'selection_required');
     assert.ok(requests.slice(count).some(r => r.method === 'tools/call' && r.url === url + '/v2' && r.apiKey === 'fixture-value' && !r.auth)); checks++;
+    await removeCredentials();
+    removeCredentials = undefined;
+    await settleCredentials();
+    assert.match((await lifecycle({ action: 'begin', topic: 'provider removed' })).error, /等待 DSH 凭据服务/);
+    await configure({ url, auth: 'none' });
+    assert.equal((await lifecycle({ action: 'begin', topic: 'anonymous fixture' })).retrieval, 'selection_required');
+    assert.ok(!requests.at(-1).auth && !requests.at(-1).apiKey); checks++;
     await configure({ url, credentialRef: '' });
     assert.doesNotMatch((await capture(agent)).prompt.sections.find(s => s.name === 'tools:sdk').text, /mcp__ptc-weknora__/); checks++;
     await configure({});
     assert.equal((await lifecycle(begin)).targetId, 'weknora-zcode');
     assert.match((await run('mcp__team__add_document', {})).error.message, /当前选择/);
     assert.doesNotMatch((await capture(agent)).prompt.sections.find(s => s.name === 'tools:sdk').text, /mcp__ptc-weknora__/); checks++;
-  } finally { globalThis.fetch = fetch; await removeCredentials(); }
+  } finally { globalThis.fetch = fetch; await removeCredentials?.(); }
 
   let steered = false;
   intercept = raw => {
