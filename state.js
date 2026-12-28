@@ -70,6 +70,7 @@ export function applyEvent(state, event) {
       excludedHits: (task.excludedHits ?? []).filter(hit => hit.knowledge_id !== knowledgeId),
       readIds: (task.readIds ?? []).filter(id => id !== knowledgeId), readProgress: without(task.readProgress),
       readBases: without(task.readBases), readBoundaries: without(task.readBoundaries),
+      reviews: without(task.reviews), readPermits: without(task.readPermits),
       hits: (task.hits ?? []).filter(hit => hit.knowledge_id !== knowledgeId),
     };
     updated.evidenceSeen = updated.readIds.length > 0;
@@ -85,8 +86,12 @@ export function applyEvent(state, event) {
   if (record.type === 'read') {
     const task = state.tasks[record.taskId];
     if (!task) return state;
+    // A read receipt includes its batch usage, including failed queries and re-reads.
+    // Accept it exactly once, in order, even if both transport events are replayed.
+    if (record.readVersion != null && record.readVersion !== (task.readVersion ?? 0) + 1) return state;
     const ids = Array.isArray(record.knowledgeIds) ? record.knowledgeIds.filter(id => typeof id === 'string') : [];
-    const seen = new Set(task.readIds ?? []);
+    const seen = new Set(completedIds(task));
+    const reviews = new Map(Object.entries(task.reviews ?? {}));
     if (!Object.hasOwn(record, 'pages')) for (const id of ids) seen.add(id); // legacy records
     const progress = new Map(Object.entries(task.readProgress ?? {}));
     const readBases = new Map(Object.entries(task.readBases ?? {}));
@@ -99,7 +104,8 @@ export function applyEvent(state, event) {
       const changedBase = page.knowledge_base_id && readBases.has(id) && readBases.get(id) !== page.knowledge_base_id;
       if (changedBase ? page.offset !== 0 : (prior === null || (page.offset != null && page.offset !== (prior ?? 0)))) continue;
       if (page.nextOffset === null || (Number.isSafeInteger(page.nextOffset) && page.nextOffset > (changedBase ? 0 : prior ?? 0))) {
-        seen.add(id);
+        if (page.nextOffset === null) seen.add(id); else seen.delete(id);
+        reviews.delete(id);
         if (page.knowledge_base_id) readBases.set(id, page.knowledge_base_id);
         progress.set(id, page.nextOffset);
         if (page.nextOffset !== null && page.boundary) boundaries.set(id, page.boundary);
@@ -107,9 +113,26 @@ export function applyEvent(state, event) {
       }
     }
     const grants = new Set(task.privateReadGrants ?? []);
+    for (const review of record.reviews ?? []) {
+      const id = review.knowledge_id;
+      const hit = task.hits?.find(h => h.knowledge_id === id);
+      if (task.requireFull || !hit || (hit.knowledge_base_id && hit.knowledge_base_id !== review.knowledge_base_id)) continue;
+      if (review.status === 'skipped' && review.reason?.trim()) reviews.set(id, review);
+      if (review.status === 'excerpt' && review.query?.trim() && Number.isSafeInteger(review.count) && review.count > 0) {
+        reviews.set(id, review);
+        if (record.grantedBases?.includes(review.knowledge_base_id)) grants.add(review.knowledge_base_id);
+      }
+    }
     for (const id of record.grantedBases ?? []) if ([...readBases.values()].includes(id)) grants.add(id);
     const updated = { ...task, evidenceSeen: seen.size > 0, readIds: [...seen], readProgress: Object.fromEntries(progress),
-      readBases: Object.fromEntries(readBases), readBoundaries: Object.fromEntries(boundaries), privateReadGrants: [...grants] };
+      reviews: Object.fromEntries(reviews), readBases: Object.fromEntries(readBases),
+      readBoundaries: Object.fromEntries(boundaries), privateReadGrants: [...grants] };
+    if (record.readVersion != null) {
+      updated.readVersion = record.readVersion;
+      updated.readUsage = record.readUsage;
+      updated.readPermits = record.readPermits;
+      updated.readPaused = record.readPaused === true;
+    }
     updated.needsEvidence = needsReading(updated);
     return { ...state, tasks: { ...state.tasks, [record.taskId]: updated } };
   }
@@ -119,19 +142,44 @@ export function currentTask(state) { return state.tasks[state.activeId] ?? null;
 export function pendingEntries(state, taskId) { return Object.values(state.entries).filter(e => (!taskId || e.taskId === taskId) && e.status === 'pending'); }
 export function unreadHits(task) {
   if (!Array.isArray(task?.hits)) return [];
-  const ids = new Set(task.readIds ?? []);
-  const progress = task.readProgress && typeof task.readProgress === 'object' ? task.readProgress : null;
+  const ids = new Set(completedIds(task));
   return task.hits.filter(hit => {
     const id = hit?.knowledge_id;
     if (typeof id !== 'string') return false;
-    if (!ids.has(id) || (hit.knowledge_base_id && Object.hasOwn(task.readBases ?? {}, id) && task.readBases[id] !== hit.knowledge_base_id)) return true;
-    // Older read records had no page map; treat those as read to stay compatible.
-    return progress !== null && Object.prototype.hasOwnProperty.call(progress, id) && progress[id] !== null;
+    return !ids.has(id) || (hit.knowledge_base_id && Object.hasOwn(task.readBases ?? {}, id) && task.readBases[id] !== hit.knowledge_base_id);
+  });
+}
+// A numeric cursor in a 0.2.14 receipt means *started*, not verified.
+export function completedIds(task) {
+  return (task.readIds ?? []).filter(id => !Object.hasOwn(task.readProgress ?? {}, id) || task.readProgress[id] === null);
+}
+export function readingUsage(task) {
+  if (task.readUsage) return task.readUsage;
+  // Legacy logs didn't record last-page sizes or elapsed time. Charge known offsets only.
+  const byDocument = Object.fromEntries(Object.entries(task.readProgress ?? {}).filter(([, n]) => Number.isSafeInteger(n) && n > 0));
+  return { byDocument, chunks: Object.values(byDocument).reduce((sum, n) => sum + n, 0), elapsedMs: 0 };
+}
+export function readingLimits({ maxDocumentChunks = 100, maxTaskChunks = 300, maxReadSeconds = 120 } = {}) {
+  return { maxDocumentChunks, maxTaskChunks, maxReadSeconds };
+}
+export function remainingBudget(usage, limits, id) {
+  const used = Object.hasOwn(usage.byDocument, id) ? usage.byDocument[id] : 0;
+  return { chunks: Math.max(0, Math.min(limits.maxTaskChunks - usage.chunks, limits.maxDocumentChunks - used)),
+    ms: Math.max(0, limits.maxReadSeconds * 1000 - usage.elapsedMs) };
+}
+export function pendingHits(task) {
+  return unreadHits(task).filter(hit => {
+    const id = hit.knowledge_id;
+    if (task.requireFull || !Object.hasOwn(task.reviews ?? {}, id)) return true;
+    const review = task.reviews[id];
+    if (hit.knowledge_base_id && hit.knowledge_base_id !== review?.knowledge_base_id) return true;
+    if (review?.status === 'skipped') return !review.reason?.trim();
+    return review?.status !== 'excerpt' || !review.query?.trim() || !Number.isSafeInteger(review.count) || review.count < 1;
   });
 }
 export function needsReading(task) {
   if (!task) return false;
-  if (Array.isArray(task.hits)) return unreadHits(task).length > 0;
+  if (Array.isArray(task.hits)) return pendingHits(task).length > 0;
   return task.needsEvidence === true && task.evidenceSeen !== true;
 }
 // A failed search can still return the catalog for a later explicit reselection.
@@ -149,8 +197,10 @@ export function taskGate(state, { allowOffline = false } = {}) {
   if (!task || task.closed || task.userSeq !== state.userSeq) return '先调用 knowledge_task(action="begin")；同一任务的后续消息用 action="continue" 复用检索，新问题用 action="supplement"。';
   const blocker = retrievalBlocker(task, state.child);
   if (blocker) return blocker;
+  if (task.readPaused) return '原文阅读已暂停，等待用户明确继续，不要自动重试。';
   if (task.retrieval === 'offline' && allowOffline) return undefined;
-  if (needsReading(task)) return '检索命中原文：先用 knowledge_read 读完命中原文并核对，再执行实质操作或收尾。';
+  if (needsReading(task)) return task.requireFull ? '全文模式：需用 knowledge_read 读完命中原文。'
+    : '请先用 knowledge_read 处理待核验命中：短文读完、长文查相关片段、无关项说明理由后跳过。';
 }
 export function readTargets(raw, args, task) {
   if (raw === 'read_document') return [task.readBases?.[args.knowledge_id]];
@@ -219,8 +269,9 @@ export function workflowHint(state) {
   if (active) {
     const blocker = retrievalBlocker(task, state.child);
     if (blocker) hints.push(blocker);
+    else if (task.readPaused) hints.push('阅读已暂停，等待用户明确继续，不要自动重试。');
     else if (task.retrieval === 'offline') hints.push('离线任务若仍有未读，只能用 pending 收尾。');
-    else if (needsReading(task)) hints.push('先用 knowledge_read 核验剩余原文。');
+    else if (needsReading(task)) hints.push(task.requireFull ? '全文模式：用 knowledge_read 核验剩余原文。' : '用 knowledge_read 处理待核验命中，检查 pendingHitCount，不要循环追读已跳过或已查片段的文档。');
     else hints.push('完成本任务后、交付前调用 knowledge_task(finish)。');
   }
   if (previous || pending) {
@@ -236,8 +287,11 @@ export function summarize(state) {
     closed: task.closed, planOnly: task.planOnly, project: task.project, currentInputAcknowledged: task.userSeq === state.userSeq,
     outcome: task.outcome ?? null, reason: task.reason ?? null, searchedBases: task.searchedBases ?? [], queries: task.queries ?? [],
     retrievalHistory: task.retrievalHistory ?? [], error: task.error ?? null, needsEvidence: needsReading(task),
-    evidenceSeen: task.evidenceSeen === true, unreadHitCount: unreadHits(task).length, selection: task.selection ?? null,
-    hits: task.hits ?? [], readIds: task.readIds ?? [], readProgress: task.readProgress ?? {}, mode: task.mode ?? null,
+    evidenceSeen: task.readIds ? completedIds(task).length > 0 : task.evidenceSeen === true, selection: task.selection ?? null,
+    unreadHitCount: unreadHits(task).length, pendingHitCount: pendingHits(task).length,
+    requireFull: task.requireFull === true, readPaused: task.readPaused === true, readUsage: readingUsage(task),
+    reviews: task.reviews ?? {}, readPermits: task.readPermits ?? {},
+    hits: task.hits ?? [], readIds: completedIds(task), readProgress: task.readProgress ?? {}, mode: task.mode ?? null,
     searchLimit: task.searchLimit ?? null, currentHitCount: task.currentHitCount ?? null, deletions: task.deletions ?? [],
     readBases: task.readBases ?? {},
     excludedHitCount: task.excludedHits?.length ?? 0, deniedBases: task.deniedBases ?? [],

@@ -54,6 +54,11 @@ export function checkDocument(document, id, base) {
 
 export function pageProgress(document, id, base, offset, previous) {
   const chunks = checkDocument(document, id, base);
+  // A query response is never proof of full coverage, even if its own page ends here.
+  if (document.query || document.document?.query || document.match_count > 0
+    || (Array.isArray(chunks) && chunks.some(c => c?.role === 'match'))) {
+    throw new Error('查询片段不是全文分页，未更新进度。');
+  }
   const total = document.total_chunks;
   const next = document.next_offset ?? null;
   if (!Array.isArray(chunks) || !chunks.length || chunks.some(chunk => typeof chunk?.content !== 'string')
@@ -88,4 +93,40 @@ export function pageProgress(document, id, base, offset, previous) {
   const page = { knowledge_id: id, knowledge_base_id: base.id, offset, nextOffset: next };
   if (next !== null) page.boundary = { lastIndex, lastId: chunks.at(-1).chunk_id ?? null };
   return page;
+}
+
+// read_document({knowledge_id, query}) returns the chunks around the matches
+// plus `match_count`, `query` and `truncated`. Unlike pageProgress it proves
+// relevance rather than coverage: identity via checkDocument, then every
+// match block must itself contain all query terms (case-insensitive), so an
+// empty page, a wrong library or an unrelated query cannot unlock a document.
+export function excerptProgress(document, id, base, query) {
+  const chunks = checkDocument(document, id, base);
+  const terms = typeof query === 'string' ? query.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+  if (!terms.length) throw new Error('read_document 片段校验缺少查询词。');
+  // Servers may normalise case or whitespace in the echoed query; compare term sets.
+  const normal = value => String(value).trim().toLowerCase().split(/\s+/).filter(Boolean).sort().join(' ');
+  const echoed = document?.query ?? document?.document?.query;
+  if (echoed != null && normal(echoed) !== terms.slice().sort().join(' ')) throw new Error('read_document 回包的查询词与请求不一致。');
+  if (!Array.isArray(chunks) || !chunks.length) throw new Error('read_document 片段为空，未命中任何内容。');
+  // Every returned block must carry text; a hollow page is not an excerpt.
+  if (chunks.some(chunk => typeof chunk?.content !== 'string' || !chunk.content.trim())) {
+    throw new Error('read_document 片段包含空块。');
+  }
+  // Only blocks marked as matches count, and each must itself contain every
+  // query term (case-insensitive): context or unrelated text cannot unlock a
+  // document. Servers that omit `role` treat every block as a match.
+  const matches = chunks.filter(chunk => chunk?.role == null || chunk.role === 'match');
+  if (!matches.length || matches.some(chunk => !terms.every(term => chunk.content.toLowerCase().includes(term)))) {
+    throw new Error('read_document 命中块未包含全部查询词，不能视为相关命中。');
+  }
+  const count = document.match_count ?? document.document?.match_count;
+  if (count != null && (!Number.isSafeInteger(Number(count)) || Number(count) !== matches.length)) {
+    throw new Error('read_document 命中数与返回块不一致。');
+  }
+  const fetched = document.fetched_chunks ?? document.document?.fetched_chunks;
+  if (fetched != null && fetched !== chunks.length) throw new Error('read_document 返回块数与 fetched_chunks 不一致。');
+  if (document.truncated === true || document.is_truncated === true || document.partial === true
+    || document.document?.truncated === true) throw new Error('read_document 片段被截断，请缩小查询范围。');
+  return { count: matches.length };
 }

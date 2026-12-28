@@ -4,6 +4,12 @@
   const MODULE_ID = '@shabahu/dsh-ptc-weknora';
   const NS = 'ptcWeKnora';
   const DEFAULT_SERVERS = ['weknora-zcode', 'ptc-weknora'];
+  // Mirrors the volatile limits in settings.js.
+  const BUDGETS = {
+    maxDocumentChunks: { default: 100, min: 1, max: 100000 },
+    maxTaskChunks: { default: 300, min: 1, max: 1000000 },
+    maxReadSeconds: { default: 120, min: 1, max: 3600 },
+  };
   const MCP = {
     list_knowledge_bases: ['查询知识库列表', 'list knowledge bases'],
     search_knowledge: ['检索知识', 'search knowledge'],
@@ -157,6 +163,21 @@
     return 'saved';
   }
 
+  // Budget edits touch only the three reading limits. They never involve the
+  // endpoint, a credential or the revision-guarded connection save, and the
+  // settings service ignores them for connection subscribers.
+  async function saveBudget(form, base, draft) {
+    if (!base.writable || base.revision !== form.getSnapshot().revision) return 'conflict';
+    const values = {};
+    for (const [key, { min, max }] of Object.entries(BUDGETS)) {
+      const value = Number(draft[key]);
+      if (!Number.isInteger(value) || value < min || value > max) return 'invalidBudget';
+      values[key] = value;
+    }
+    const ops = Object.entries(values).map(([key, value]) => ({ op: 'set', path: [key], value }));
+    return await form.mutate(ops, base.revision) ? 'budgetSaved' : 'conflict';
+  }
+
   function installSettings(ctx, React, packageName) {
     const locale = 'ptcWeKnora.settings';
     const copy = {
@@ -182,6 +203,13 @@
       invalidServer: ["服务名限 1–32 位英文字母、数字、下划线或短横线。","Use 1–32 letters, digits, underscores or hyphens."],
       invalidUrl: ["请填写有效的 HTTP(S) 地址，不含账号、密码、参数或片段。","Enter an HTTP(S) URL without credentials, query or fragment."],
       invalidTimeout: ["超时需为 1–600 秒的整数。","Enter a whole number from 1 to 600 seconds."],
+      budgetTitle: ["阅读预算","Reading budgets"],
+      budgetHelp: ["超限后停止自动阅读。可跳过无关项、查看片段、继续全文或暂停。修改预算不会重连。","When a limit is reached, skip unrelated results, read excerpts, continue the full text, or pause. Changing limits does not reconnect."],
+      maxDocumentChunks: ["单篇文档上限（块）","Chunks per document"],
+      maxTaskChunks: ["单个任务总上限（块）","Total chunks per task"],
+      maxReadSeconds: ["单个任务累计阅读时限（秒）","Total read time per task (seconds)"],
+      invalidBudget: ["预算需为允许范围内的正整数。","Enter a whole number within the allowed range."],
+      budgetSaved: ["阅读预算已保存，下次读取生效。","Reading budgets saved. They apply from the next read."],
       needToken: ["请填写凭据。更换地址或认证方式后需重新输入。","Enter the credential again after changing the endpoint or authentication."],
       badToken: ["请只填写令牌，不含空格或 Bearer 前缀。","Enter the token without spaces or a Bearer prefix."],
       secretFailed: ["无法保存凭据，请检查 DSH 凭据服务。","Could not store the credential. Check DSH credentials."],
@@ -198,7 +226,7 @@
     const form = ctx.configForms.get('ptc-weknora-settings');
     const save = (base, draft) => saveConnection(form, ctx.remote.credentials, base, draft);
     ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
-      name: 'plugins.bundle.config', key: packageName, locale, inject: () => ({ save }),
+      name: 'plugins.bundle.config', key: packageName, locale, inject: () => ({ save, saveBudget: (base, draft) => saveBudget(form, base, draft) }),
     }, Settings));
 
     const h = React.createElement;
@@ -209,9 +237,10 @@
     const hint = { fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)' };
     const listen = listener => form.subscribe(listener);
     const snapshot = () => form.getSnapshot();
-    function Settings({ t, save }) {
+    function Settings({ t, save, saveBudget }) {
       const live = React.useSyncExternalStore(listen, snapshot);
       const [editing, setEditing] = React.useState(null);
+      const [budget, setBudget] = React.useState(null);
       const [note, setNote] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       if (live.status !== 'ready') return h('div', { role: 'status' }, t(live.status));
@@ -239,9 +268,24 @@
         } catch { setNote('saveFailed'); }
         finally { setBusy(false); }
       }
+      // Budget edits are independent of connection edits and never stage a token.
+      const budgetBase = budget?.base ?? live;
+      // The budget panel always reflects the live configuration, not a stale connection draft.
+      const budgetDraft = budget?.draft ?? Object.fromEntries(Object.keys(BUDGETS).map(key => [key, String(live.value[key] ?? BUDGETS[key].default)]));
+      async function submitBudget(event) {
+        event.preventDefault(); if (disabled || !budget) return;
+        setBusy(true);
+        try {
+          const result = await saveBudget(budgetBase, budgetDraft);
+          if (result === 'budgetSaved') setBudget(null);
+          setNote(result);
+        } catch { setNote('saveFailed'); }
+        finally { setBusy(false); }
+      }
       const message = busy ? 'saving' : !live.writable ? 'readOnly' : note;
-      const error = message && !['saving', 'saved', 'readOnly'].includes(message);
-      return h('form', { onSubmit: submit, style: { display: 'grid', gap: 12, fontSize: 13, gridTemplateColumns: 'minmax(0, 1fr)' } },
+      const error = message && !['saving', 'saved', 'budgetSaved', 'readOnly'].includes(message);
+      const formStyle = { display: 'grid', gap: 12, fontSize: 13, gridTemplateColumns: 'minmax(0, 1fr)' };
+      const connectionForm = h('form', { onSubmit: submit, style: formStyle },
         h('h4', { style: { margin: 0, fontSize: 14, fontWeight: 500 } }, t('title')),
         field('mode', select('mode', [['reuse', t('reuse')], ['direct', t('direct')]])),
         !direct && field('server', h('input', { ...props('serverName'), required: true, maxLength: 32, spellCheck: false }), 'reuseHelp'),
@@ -252,11 +296,23 @@
         direct && draft.auth !== 'none' && field('token', h('input', { ...props('token'), type: 'password', autoComplete: 'new-password',
           placeholder: keep ? t('keep') : '', required: !keep }), 'tokenHelp'),
         direct && field('timeout', h('input', { ...props('seconds'), type: 'number', required: true, min: 1, max: 600, step: 1 })),
-        message && h('div', { role: error ? 'alert' : 'status', style: error ? { ...hint, color: 'var(--dsw-alias-state-error-primary)' } : hint }, t(message)),
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' } },
           editing && h('button', { type: 'button', style: button, disabled: busy, onClick() { setEditing(null); setNote(''); } }, t('cancel')),
           h('button', { type: 'submit', disabled: disabled || !editing, style: { ...button, opacity: disabled || !editing ? 0.5 : 1,
             color: 'var(--dsw-alias-link)' } }, t('save'))));
+      // Separate forms keep native validation and Enter scoped to the active editor.
+      const budgetForm = h('form', { onSubmit: submitBudget, 'aria-label': t('budgetTitle'),
+        style: { ...formStyle, marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l4)' } },
+        h('h4', { style: { margin: 0, fontSize: 14, fontWeight: 500 } }, t('budgetTitle')),
+        h('span', { style: hint }, t('budgetHelp')),
+        ...Object.entries(BUDGETS).map(([key, { min, max }]) => field(key, h('input', { value: budgetDraft[key], disabled, style: control, type: 'number',
+          min, max, required: true, step: 1, onChange(event) { setBudget({ base: budgetBase, draft: { ...budgetDraft, [key]: event.target.value } }); setNote(''); } }))),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' } },
+          budget && h('button', { type: 'button', style: button, disabled: busy, onClick() { setBudget(null); setNote(''); } }, t('cancel')),
+          h('button', { type: 'submit', disabled: disabled || !budget, style: { ...button, opacity: disabled || !budget ? 0.5 : 1,
+            color: 'var(--dsw-alias-link)' } }, t('save'))));
+      return h('div', null, connectionForm, budgetForm,
+        message && h('div', { role: error ? 'alert' : 'status', style: error ? { ...hint, color: 'var(--dsw-alias-state-error-primary)' } : hint }, t(message)));
     }
   }
 
@@ -274,5 +330,5 @@
   }
 
   if (typeof window !== 'undefined') window.__ModuleLoader__.load({ id: MODULE_ID, factory });
-  else if (typeof module !== 'undefined') module.exports = { saveConnection, registerRows, rowTitle, dictionary };
+  else if (typeof module !== 'undefined') module.exports = { saveConnection, saveBudget, BUDGETS, registerRows, rowTitle, dictionary };
 })();

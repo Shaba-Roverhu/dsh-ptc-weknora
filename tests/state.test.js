@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initialState, applyEvent, gateReason, currentTask, pendingEntries, workflowHint, summarize, MCP_PREFIX } from '../state.js';
+import { initialState, applyEvent, gateReason, currentTask, pendingEntries, workflowHint, summarize, readingLimits, remainingBudget, MCP_PREFIX } from '../state.js';
 const task = (overrides = {}) => ({ id: 't', sessionId: 's', topic: 'test', turn: 0, userSeq: -1, retrieval: 'ready', closed: false, planOnly: false, ...overrides });
 const record = (type, payload, name = type === 'task' ? 'knowledge_task' : 'knowledge_writeback') => ({ type: 'tool/ptc-dispatch', seq: 1, data: { name, isError: false, meta: { weknoraFlow: { version: 1, type, ...payload } } } });
 function ready(overrides) { return applyEvent(initialState({ id: 's' }), record('task', { task: task(overrides) })); }
@@ -297,4 +297,61 @@ test('raw WeKnora scoped reads require a task and cannot target an unauthorized 
   assert.equal(gateReason({ name: MCP_PREFIX + 'search_knowledge', arguments: { knowledge_base_ids: ['priv'] } }, approved), undefined);
   const described = ready({ bases: [{ id: 'hidden', name: '内部资料', description: '仅私密人员可见' }], searchedBases: ['code'] });
   assert.match(gateReason({ name: MCP_PREFIX + 'search_knowledge', arguments: { knowledge_base_ids: ['hidden'] } }, described), /私密/);
+});
+
+const hit = { knowledge_id: 'long', knowledge_base_id: 'c' };
+const withReview = (state, fields, extra = {}) => applyEvent(state, record('read', {
+  taskId: 't', pages: [], knowledgeIds: [], reviews: [{ ...hit, ...fields }], ...extra,
+}, 'knowledge_read'));
+test('an irrelevant legacy hit at offset 7400 can be dismissed without completing it', () => {
+  const state = ready({ hits: [hit], readIds: ['long'], readBases: { long: 'c' }, readProgress: { long: 7400 }, evidenceSeen: true });
+  const before = summarize(state).activeTask;
+  assert.equal(before.pendingHitCount, 1);
+  assert.equal(before.evidenceSeen, false);
+  assert.deepEqual(before.readIds, []);
+  assert.deepEqual(remainingBudget(before.readUsage, readingLimits(), 'long'), { chunks: 0, ms: 120000 });
+  const next = withReview(state, { status: 'skipped', reason: 'unrelated {{secret}}' });
+  const current = summarize(next).activeTask;
+  assert.equal(current.readProgress.long, 7400);
+  assert.equal(current.pendingHitCount, 0);
+  assert.equal(current.unreadHitCount, 1);
+  assert.equal(current.evidenceSeen, false);
+  assert.equal(gateReason({ name: 'edit' }, next), undefined);
+  assert.doesNotMatch(workflowHint(next), /secret|long|7400/);
+  assert.match(gateReason({ name: MCP_PREFIX + 'read_document', arguments: { knowledge_id: 'long' } }, next), /knowledge_read/);
+});
+test('only a valid disposition for the current hit can resolve the gate', () => {
+  const state = ready({ hits: [hit] });
+  for (const bad of [
+    { status: 'skipped', reason: ' ' }, { status: 'skipped', reason: 'other', knowledge_base_id: 'other' },
+    { status: 'excerpt', query: 'a', count: 0 }, { status: 'excerpt', count: 1 },
+    { status: 'excerpt', query: 'a', count: 1, knowledge_id: 'other' },
+  ]) assert.match(gateReason({ name: 'bash' }, withReview(state, bad)), /knowledge_read/);
+  const excerpt = { status: 'excerpt', query: 'part', count: 1 };
+  const partial = withReview(state, excerpt);
+  assert.equal(gateReason({ name: 'bash' }, partial), undefined);
+  assert.deepEqual(currentTask(partial).readProgress, {});
+  assert.deepEqual(currentTask(partial).readIds, []);
+  assert.equal(summarize(partial).activeTask.evidenceSeen, false);
+  for (const review of [excerpt, { status: 'skipped', reason: 'other' }]) {
+    const strict = withReview(ready({ hits: [hit], requireFull: true }), review);
+    assert.match(gateReason({ name: 'knowledge_writeback' }, strict), /全文/);
+  }
+  const removed = applyEvent(partial, record('delete', { taskId: 't', knowledgeId: 'long', kbId: 'c' }));
+  assert.deepEqual(currentTask(removed).reviews, {});
+});
+test('read budgets survive replay and old receipts cannot rewind usage or pause', () => {
+  const limits = readingLimits();
+  assert.deepEqual(limits, { maxDocumentChunks: 100, maxTaskChunks: 300, maxReadSeconds: 120 });
+  const readUsage = { byDocument: { long: 90, other: 205 }, chunks: 295, elapsedMs: 119990 };
+  assert.deepEqual(remainingBudget(readUsage, limits, 'long'), { chunks: 5, ms: 10 });
+  assert.deepEqual(remainingBudget(readUsage, readingLimits({ maxTaskChunks: 500 }), 'long'), { chunks: 10, ms: 10 });
+  assert.deepEqual(remainingBudget(readUsage, readingLimits({ maxReadSeconds: 10 }), '__proto__'), { chunks: 5, ms: 0 });
+  const pause = record('read', { taskId: 't', pages: [], readVersion: 1, readUsage, readPaused: true }, 'knowledge_read');
+  const paused = applyEvent(ready({ hits: [hit] }), pause);
+  assert.match(gateReason({ name: 'edit' }, paused), /暂停/);
+  assert.match(workflowHint(paused), /暂停/);
+  assert.equal(applyEvent(paused, pause), paused);
+  assert.equal(withReview(paused, { status: 'skipped', reason: 'late' }, { readVersion: 1 }), paused);
+  assert.equal(summarize(paused).activeTask.readUsage.chunks, 295);
 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { NotDispatchedError, decodeMcp, prepareEntry, commitEntry } from '../repository.js';
+import { NotDispatchedError, decodeMcp, hitPreview, prepareEntry, commitEntry, searchRows } from '../repository.js';
 
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const escape = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1169,4 +1169,67 @@ test('the XML fallback supplies missing manual metadata but cannot contradict a 
   assert.equal((await prepare(partial, xml.replace('<document ', '<document id="other" '))).error.code, 'IDENTITY_MISMATCH');
   assert.equal((await prepare({ ...partial, metadata: { content: 'wrong' }, source: 'manual' })).error.code, 'INCOMPLETE_DOCUMENT');
   assert.equal((await prepare({ knowledge_id: 'foreign', data: partial })).error.code, 'IDENTITY_MISMATCH');
+});
+
+test('hitPreview returns a bounded snippet and score from structured rows without inventing fields', () => {
+  assert.deepEqual(hitPreview({ score: 0.925, match_snippet: '... A & B ...', content: 'full text' }), { score: 0.925, snippet: '... A & B ...' });
+  assert.deepEqual(hitPreview({ score: '0.7', content: '  only   content  ' }), { score: 0.7, snippet: 'only content' });
+  assert.deepEqual(hitPreview({ similarity: 0.5, snippet: 'alt' }), { score: 0.5, snippet: 'alt' });
+  // The first nonempty text field wins; match_snippet beats content.
+  assert.equal(hitPreview({ match_snippet: ' ', snippet: 'second', content: 'third' }).snippet, 'second');
+  assert.deepEqual(hitPreview({ knowledge_id: 'x' }), {});
+  assert.deepEqual(hitPreview({ score: 'N/A', content: 'c' }), { snippet: 'c' });
+  assert.deepEqual(hitPreview({ score: 'abc' }), {});
+  assert.deepEqual(hitPreview({ score: Infinity }), {});
+  assert.deepEqual(hitPreview({ score: NaN, content: '   ' }), {});
+  for (const bad of [null, undefined, 'error', 42, [], {}]) assert.deepEqual(hitPreview(bad), {});
+});
+
+test('hitPreview caps snippets at 400 characters after whitespace normalisation', () => {
+  // Whitespace runs collapse to one space before the cap is applied.
+  assert.equal(hitPreview({ content: `x${' \n '.repeat(300)}y` }).snippet, 'x y');
+  const spaced = Array.from({ length: 300 }, (_, i) => `w${i}`).join(' \n ');
+  assert.equal(hitPreview({ content: spaced }).snippet.length, 400);
+  assert.equal(hitPreview({ content: spaced }).snippet, spaced.replace(/\s+/g, ' ').slice(0, 400));
+  assert.equal(hitPreview({ content: 'a'.repeat(400) }).snippet.length, 400);
+  assert.equal(hitPreview({ content: 'a'.repeat(399) }).snippet.length, 399);
+  assert.equal(hitPreview({ content: 'a'.repeat(1000) }).snippet.length, 400);
+  assert.equal(hitPreview({ match_snippet: '\n\t ' }).snippet, undefined);
+});
+
+test('searchRows(value).map(hitPreview) yields previews for both the XML envelope and structured rows', () => {
+  const envelope = '<search_results count="2">'
+    + '<chunk rank="1" score="0.943" knowledge_id="a" knowledge_title="T">'
+    + '<match_snippet>... ## 复用边界 A &amp; B &lt;x&gt; ...</match_snippet><content>## full</content></chunk>'
+    + '<result rank="2" similarity="0.5" knowledge_id="b">'
+    + '<match_snippet>second &quot;hit&quot;</match_snippet><content>body</content></result></search_results>';
+  const previews = searchRows(envelope).map(hitPreview);
+  assert.deepEqual(previews, [
+    { score: 0.943, snippet: '... ## 复用边界 A & B <x> ...' },
+    { score: 0.5, snippet: 'second "hit"' },
+  ]);
+  // A <result> with only <content> falls back to it as the snippet.
+  const contentOnly = '<search_results count="1"><result knowledge_id="a"><content>only &amp; content</content></result></search_results>';
+  assert.deepEqual(searchRows(contentOnly).map(hitPreview), [{ snippet: 'only & content' }]);
+  const structured = { count: 1, results: [{ knowledge_id: 'a', score: 0.8, match_snippet: 's', content: 'c' }] };
+  assert.deepEqual(searchRows(structured).map(hitPreview), [{ score: 0.8, snippet: 's' }]);
+});
+
+test('hitPreview keeps the searchRows contract intact for the same envelope', () => {
+  const envelope = '<search_results count="1"><chunk rank="1" score="0.9" knowledge_id="a" knowledge_title="T">'
+    + '<match_snippet>snippet</match_snippet><content>body</content></chunk></search_results>';
+  const [row] = searchRows(envelope);
+  assert.equal(row.knowledge_id, 'a');
+  assert.equal(row.knowledge_title, 'T');
+  assert.equal(row.score, '0.9');
+  assert.deepEqual(hitPreview(row), { score: 0.9, snippet: 'snippet' });
+  // Attribute-only rows from earlier tests still parse and carry no preview text.
+  const bare = searchRows("<search_results count='1'><chunk knowledge_id='x' knowledge_title='A &amp; B'/></search_results>")[0];
+  assert.equal(bare.knowledge_title, 'A & B');
+  assert.deepEqual(hitPreview(bare), {});
+  const mixed = searchRows('<search_results count="2"><chunk knowledge_id="x"/><result knowledge_id="y"><content>A & B</content></result></search_results>');
+  assert.deepEqual(mixed.map(row => row.knowledge_id), ['x', 'y']);
+  assert.deepEqual(hitPreview(mixed[1]), {});
+  // Malformed XML is still rejected by searchRows, never turned into a preview.
+  assert.equal(searchRows('<search_results count="2"><chunk knowledge_id="x"/></search_results>'), null);
 });

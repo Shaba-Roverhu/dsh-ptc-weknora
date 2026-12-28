@@ -401,7 +401,15 @@ export function searchRows(value) {
     const root = /^<(search_results|grep_results)\b([^>]*)>([\s\S]*)<\/\1>$/.exec(xml);
     if (!root) return null;
     const info = attributes(root[2]);
-    const rows = [...root[3].matchAll(/<(?:result|chunk)\b([^>]*)>/g)].map(match => attributes(match[1]));
+    const rowPattern = /<(result|chunk)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/g;
+    const rows = [...root[3].matchAll(rowPattern)].map(([, , attrs, body = '']) => {
+      const row = attributes(attrs);
+      for (const [, key, text] of body.matchAll(/<(match_snippet|snippet|content)\b[^>]*>([\s\S]*?)<\/\1>/g)) {
+        // Preview text is optional; a raw ampersand shouldn't lose an otherwise valid ID.
+        try { row[key] = markdownText(text); } catch { /* Omit an ambiguous preview. */ }
+      }
+      return row;
+    });
     if ((!rows.length && Number(info.count ?? info.total) !== 0) || (info.count != null && Number(info.count) !== rows.length)) return null;
     return rows;
   }
@@ -409,6 +417,18 @@ export function searchRows(value) {
   if (!Array.isArray(rows)) return value?.count === 0 ? [] : null;
   if ((value?.count != null && Number(value.count) !== rows.length) || (!rows.length && Number(value?.total) > 0)) return null;
   return rows;
+}
+
+// Only these bounded, untrusted hints enter the task projection, never the system prompt.
+export function hitPreview(row) {
+  if (!object(row)) return {};
+  const value = row.score ?? row.similarity;
+  const score = typeof value === 'string' && value.trim() ? Number(value) : value;
+  const text = [row.match_snippet, row.snippet, row.content].find(part => typeof part === 'string' && part.trim());
+  return {
+    ...(Number.isFinite(score) && { score }),
+    ...(text && { snippet: text.trim().replace(/\s+/g, ' ').slice(0, 400) }),
+  };
 }
 
 function searchHints(value) {

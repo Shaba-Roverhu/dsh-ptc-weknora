@@ -8,7 +8,7 @@ const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8'
 const source = read('client.js');
 const box = { module: {}, URL, crypto: webcrypto };
 vm.runInNewContext(source, box);
-const { saveConnection, rowTitle, dictionary, registerRows } = box.module.exports;
+const { saveConnection, saveBudget, BUDGETS, rowTitle, dictionary, registerRows } = box.module.exports;
 
 test('the browser factory is registered for this package, with no relative dependencies', () => {
   const loads = [];
@@ -144,4 +144,53 @@ test('switching to a configured server clears the direct URL and retires only th
   assert.equal(await save({ mode: 'reuse', serverName: 'team' }), 'saved');
   assert.equal(calls[0].serverName, 'team'); assert.equal(calls[0].url, '');
   assert.equal(calls[0].credentialRef, ''); assert.equal(secrets.size, 0);
+});
+
+// Reading budgets: three volatile positive integers, independent of the connection.
+const budgetBase = { revision: 7, writable: true, value: { ...base.value, maxDocumentChunks: 100, maxTaskChunks: 300, maxReadSeconds: 120 } };
+const budgetDraft = { maxDocumentChunks: '100', maxTaskChunks: '300', maxReadSeconds: '120' };
+function budgetServices(accepted = true) {
+  const calls = [];
+  let snapshot = budgetBase;
+  const form = { getSnapshot: () => snapshot, async mutate(ops, revision) {
+    assert.equal(revision, budgetBase.revision);
+    calls.push(Object.fromEntries(ops.map(op => [op.path[0], op.value])));
+    if (!accepted) snapshot = { ...budgetBase, revision: budgetBase.revision + 1 };
+    return accepted;
+  } };
+  return { calls, form, save: (changes, initial = budgetBase) => saveBudget(form, initial, { ...budgetDraft, ...changes }) };
+}
+
+test('the client exposes the documented reading limits', () => {
+  // Normalize the vm-realm object before comparing prototypes.
+  assert.deepEqual(JSON.parse(JSON.stringify(BUDGETS)), {
+    maxDocumentChunks: { default: 100, min: 1, max: 100000 },
+    maxTaskChunks: { default: 300, min: 1, max: 1000000 },
+    maxReadSeconds: { default: 120, min: 1, max: 3600 },
+  });
+});
+
+test('a budget save writes only the three limits and never touches credentials or the endpoint', async () => {
+  const { save, calls } = budgetServices();
+  assert.equal(await save({ maxDocumentChunks: '250', maxReadSeconds: '90' }), 'budgetSaved');
+  assert.deepEqual(calls, [{ maxDocumentChunks: 250, maxTaskChunks: 300, maxReadSeconds: 90 }]);
+  assert.doesNotMatch(JSON.stringify(calls), /credentialRef|url|serverName|auth|timeoutMs|PTC_WEKNORA/);
+});
+
+test('budget values must be integers within range, rejecting zero, floats, text and overflow', async () => {
+  const { save, calls } = budgetServices();
+  for (const bad of ['0', '-1', '1.5', 'abc', '', '100001']) assert.equal(await save({ maxDocumentChunks: bad }), 'invalidBudget');
+  assert.equal(await save({ maxTaskChunks: '1000001' }), 'invalidBudget');
+  assert.equal(await save({ maxTaskChunks: '1000000' }), 'budgetSaved');
+  assert.equal(await save({ maxReadSeconds: '3601' }), 'invalidBudget');
+  assert.equal(await save({ maxReadSeconds: '3600' }), 'budgetSaved');
+  assert.equal(calls.length, 2);
+});
+
+test('a budget save is refused on a stale revision or a read-only form, and reports a rejected write', async () => {
+  const { save, calls } = budgetServices(false);
+  assert.equal(await save({}), 'conflict');
+  assert.equal(await save({}, { ...budgetBase, revision: 1 }), 'conflict');
+  assert.equal(await save({}, { ...budgetBase, writable: false }), 'conflict');
+  assert.equal(calls.length, 1);
 });

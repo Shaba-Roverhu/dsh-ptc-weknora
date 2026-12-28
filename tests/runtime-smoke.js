@@ -643,6 +643,7 @@ try {
   await read(['private-long'], { limit: 1 });
   const revoked = await lifecycle({ action: 'supplement', topic: 'private excluded' });
   assert.equal(revoked.retrieval, 'selection_required');
+  assert.ok(!revoked.excludedHits.some(hit => hit.snippet), 'denied private previews are not returned');
   await lifecycle({ action: 'continue', selectedBaseIds: ['code'], reason: 'ordinary' });
   await read(['doc-1', 'doc-2']);
   assert.equal((await status()).excludedHitCount, 1);
@@ -652,6 +653,8 @@ try {
   docs.get('doc-1').kbId = 'infra';
   const migrated = await lifecycle({ action: 'supplement', topic: 'migrated', knowledgeBaseIds: ['infra'] });
   assert.ok(migrated.hits.some(h => h.knowledge_id === 'doc-1'));
+  assert.equal(migrated.readIds.includes('doc-1'), false);
+  assert.equal(Object.hasOwn(migrated.readProgress, 'doc-1'), false);
   await read(migrated.hits.map(h => h.knowledge_id));
   assert.equal((await status()).unreadHitCount, 0);
   const finalProjection = session.snapshotEvents().reduce(applyEvent, initialState(session.header));
@@ -727,7 +730,8 @@ try {
   const initial = describe();
   assert.equal(initial.ns, 'ptc-weknora-settings');
   assert.equal(initial.autoGenerate, false);
-  assert.deepEqual(initial.value, { serverName: 'weknora-zcode', url: '', auth: 'bearer', credentialRef: '', timeoutMs: 60000 }); checks++;
+  assert.deepEqual(initial.value, { serverName: 'weknora-zcode', url: '', auth: 'bearer', credentialRef: '', timeoutMs: 60000,
+    maxDocumentChunks: 100, maxTaskChunks: 300, maxReadSeconds: 120 }); checks++;
   async function configure(values) {
     const ops = Object.entries({ ...initial.value, ...values }).map(([key, value]) => ({ op: 'set', path: [key], value }));
     await ctx.settings.mutate(settings.name, ops, describe().revision);
@@ -737,6 +741,157 @@ try {
   assert.throws(() => settings.Config({ credentialRef: 'SECRET_KEY' }));
   assert.throws(() => settings.Config({ url: 'https://example.org/mcp?key=unsafe' }));
   assert.throws(() => settings.Config({ timeoutMs: 0 })); checks++;
+  for (const [key, max] of Object.entries({ maxDocumentChunks: 100000, maxTaskChunks: 1000000, maxReadSeconds: 3600 })) {
+    for (const value of [0, 1.5, max + 1]) assert.throws(() => settings.Config({ [key]: value }));
+    for (const value of [1, max]) assert.doesNotThrow(() => settings.Config({ [key]: value }));
+  }
+  checks++;
+
+  async function checkReadingControls() {
+    // A separate, synthetic library: no live KB, no real long document.
+    bases.push({ id: 'sample', name: 'Reading fixture' });
+    const sample = { ...begin, selectedBaseIds: ['sample'] };
+    const choose = label => answers.push({ answers: [{ id: 'weknora-read-budget', selected: [label] }] });
+    const short = { id: 'short', title: 'Reference', kbId: 'sample', content: 'one' };
+    const long = { id: 'long', title: 'Export.json', kbId: 'sample', content: 'needle', parts: ['one', 'two', 'needle', 'end'] };
+    docs.set(long.id, long); docs.set(short.id, short);
+    const skip = { mode: 'skip', reason: 'Unrelated data export' };
+    const excerpt = { mode: 'excerpt', query: 'needle' };
+    const found = await lifecycle(sample);
+    assert.equal(found.hits[0].snippet, 'fragment');
+    assert.doesNotMatch(await hint(), /fragment|Export/);
+    const atSkip = calls.length;
+    for (const args of [{ mode: 'skip', reason: ' ' }, { mode: 'skip', reason: 'other', offset: 1 }, { mode: 'excerpt' }]) {
+      assert.equal((await run('knowledge_read', { knowledge_ids: ['long'], ...args })).isError, true);
+    }
+    assert.equal((await run('knowledge_read', { knowledge_ids: ['absent'], ...skip })).isError, true);
+    assert.equal((await read(['long'], skip)).documents.length, 0);
+    assert.equal(calls.length, atSkip);
+    assert.equal((await status()).pendingHitCount, 1);
+    assert.equal((await status()).unreadHitCount, 2);
+    assert.equal((await status()).reviews.long.reason, skip.reason);
+    assert.equal((await run('bash', {})).isError, true);
+    await read(['short']);
+    assert.deepEqual((await status()).readIds, ['short']);
+    success(await run('bash', {}));
+    assert.equal((await run('knowledge_writeback', { ...general, relatedIds: ['long'] })).isError, true);
+    assert.equal((await run('knowledge_writeback', { ...general, evidence: ['ID: long'] })).isError, true);
+    await lifecycle({ action: 'finish', outcome: 'none', reason: 'No new findings' }); checks++;
+
+    await lifecycle(sample);
+    const bulkStart = calls.length;
+    choose('仅读取相关片段');
+    assert.equal((await read(['long'])).needsQuery.knowledge_id, 'long');
+    assert.equal(calls.length, bulkStart);
+    assert.deepEqual(questions.at(-1).questions[0].options.map(x => x.label),
+      ['跳过无关文档，继续任务（推荐）', '仅读取相关片段', '继续阅读全文', '暂停任务']);
+    assert.equal((await status()).pendingHitCount, 2);
+    const queryReply = (raw, args) => raw === 'read_document' && args.query ? {
+      knowledge_id: args.knowledge_id, knowledge_base_id: 'sample', query: args.query, match_count: 1,
+      chunks: [{ role: 'context', content: 'two' }, { role: 'match', content: 'needle' }],
+    } : undefined;
+    intercept = queryReply;
+    const fragment = await read(['long'], excerpt);
+    assert.equal(fragment.documents.length, 1, JSON.stringify(fragment.failed));
+    assert.deepEqual(calls.at(-1).args, { knowledge_id: 'long', query: 'needle' });
+    const partial = await status();
+    assert.deepEqual(partial.readProgress, {});
+    assert.deepEqual(partial.readIds, []);
+    assert.equal(partial.evidenceSeen, false);
+    assert.equal(partial.readUsage.chunks, 2);
+    assert.equal(partial.reviews.long.status, 'excerpt');
+    assert.equal((await run('mcp__weknora-zcode__read_document', { knowledge_id: 'long' })).isError, true);
+    await read(['short']);
+    success(await run('bash', {}));
+    await lifecycle({ action: 'supplement', topic: 'new question' });
+    assert.equal((await status()).pendingHitCount, 1);
+    assert.equal((await status()).readUsage.chunks, 3);
+    assert.ok((await read(['long'], { ...excerpt, query: 'missing' })).failed);
+    assert.equal((await status()).pendingHitCount, 1);
+    intercept = undefined; checks++;
+
+    // Clamp limits between pages, including the last available chunk of a batch.
+    long.title = 'Long reference';
+    let connectionChanges = 0;
+    const stopTracking = ctx.ptcWeKnoraSettings.subscribe(() => { connectionChanges++; });
+    await configure({ maxDocumentChunks: 2, maxTaskChunks: 3 });
+    stopTracking();
+    assert.equal(connectionChanges, 0); checks++;
+    await lifecycle(sample);
+    assert.deepEqual((await read(['long', 'short'], { limit: 100 })).preferExcerpt, ['long']);
+    assert.equal((await status()).readProgress.long, 2);
+    assert.equal((await status()).readUsage.chunks, 3);
+    assert.equal((await status()).readLimits.maxDocumentChunks, 2);
+    assert.deepEqual(calls.filter(c => c.raw === 'read_document').slice(-2).map(c => c.args.limit), [2, 1]);
+    const atCap = calls.length;
+    choose('跳过无关文档，继续任务（推荐）');
+    await read(['long']);
+    assert.equal(calls.length, atCap);
+    assert.equal((await status()).pendingHitCount, 0);
+    assert.equal((await status()).readProgress.long, 2);
+    assert.deepEqual((await status()).readIds, ['short']);
+    success(await run('bash', {})); checks++;
+
+    await configure({ maxDocumentChunks: 1 });
+    await lifecycle(sample);
+    await read(['long']);
+    const atPause = calls.length;
+    assert.equal((await read(['long'])).readPaused, true); // dismissed question
+    const beforeRetry = questions.length;
+    assert.match(await hint(), /暂停/);
+    assert.equal((await run('knowledge_task', { action: 'continue' })).isError, true);
+    assert.equal((await run('knowledge_read', { knowledge_ids: ['long'], ...skip })).isError, true);
+    assert.equal(calls.length, atPause);
+    assert.equal(questions.length, beforeRetry);
+    appendUser(session, createUserMessage({ content: 'Continue with this document only' }));
+    await lifecycle({ action: 'continue' });
+    choose('继续阅读全文');
+    await read(['long'], { limit: 1 });
+    assert.deepEqual((await status()).readPermits.long, { mode: 'full', knowledge_base_id: 'sample' });
+    await read(['long'], { limit: 2 });
+    assert.equal(questions.length, beforeRetry + 1);
+    assert.deepEqual((await status()).readPermits, {});
+    assert.equal((await status()).readProgress.long, null);
+    assert.equal((await status()).pendingHitCount, 1); checks++;
+
+    await configure({ maxTaskChunks: 1 });
+    await lifecycle({ ...sample, requireFull: true });
+    await read(['short']);
+    for (const args of [skip, excerpt]) assert.match((await run('knowledge_read', { knowledge_ids: ['long'], ...args })).error.message, /全文/);
+    choose('继续阅读全文');
+    await read(['long']);
+    assert.deepEqual(questions.at(-1).questions[0].options.map(x => x.label), ['继续阅读全文', '暂停任务']);
+    assert.equal((await status()).pendingHitCount, 0);
+    assert.equal((await status()).unreadHitCount, 0);
+    assert.equal((await lifecycle({ action: 'supplement', topic: 'strict' })).requireFull, true); checks++;
+
+    const childAtLimit = questions.length;
+    success(await run('knowledge_task', sample, child));
+    const childRead = async () => success(await run('knowledge_read', { knowledge_ids: ['long'] }, child));
+    assert.equal((await childRead()).documents[0].next_offset, 1);
+    assert.match((await childRead()).failed.message, /子智能体/);
+    assert.equal(questions.length, childAtLimit); checks++;
+
+    await configure({ maxReadSeconds: 1 });
+    await lifecycle(sample);
+    intercept = raw => raw === 'read_document' ? new Promise(resolve => setTimeout(() => resolve({}), 1050)) : undefined;
+    assert.match((await read(['long'])).failed.message, /时间上限/);
+    intercept = undefined;
+    const timed = await status();
+    assert.ok(timed.readUsage.elapsedMs >= 1000);
+    assert.deepEqual(timed.readIds, []);
+    const beforeTimeout = calls.length;
+    choose('暂停任务');
+    assert.equal((await read(['long'])).readPaused, true);
+    assert.equal(calls.length, beforeTimeout); checks++;
+    appendUser(session, createUserMessage({ content: 'Continue ordinary fixture' }));
+    docs.delete('short'); docs.delete('long'); bases.pop();
+    await configure({});
+    await lifecycle(begin);
+    await read(['doc-2']);
+  }
+  await checkReadingControls();
+
   const pending = await write({ ...general, title: 'connection-specific' });
   for (const raw of ['list_knowledge_bases', 'list_documents', 'search_knowledge', 'add_document']) {
     register('mcp__team__' + raw, async args => raw === 'search_knowledge' ? searchXml([]) : raw === 'list_documents' ? { documents: [] } : remote(raw, args));

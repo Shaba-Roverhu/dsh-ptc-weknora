@@ -21,10 +21,10 @@
     </g>
     <g text-anchor="middle">
       <g fill="#f3f7ff" font-weight="700" font-size="26">
-        <text x="138" y="180">限定范围检索</text><text x="400" y="180">核验原文</text>
+        <text x="138" y="180">限定范围检索</text><text x="400" y="180">分级核验</text>
       </g>
       <g fill="#bfd2e9" font-size="19">
-        <text x="138" y="216">项目与授权知识库</text><text x="400" y="216">读完命中，核对来源</text>
+        <text x="138" y="216">项目与授权知识库</text><text x="400" y="216">全文、片段或排除</text>
       </g>
     </g>
     <g font-weight="700" font-size="24">
