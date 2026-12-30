@@ -1,6 +1,6 @@
 {
   "name": "@shabahu/dsh-ptc-weknora",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "A separate PTC mode for retrieval-first work and verified WeKnora knowledge writeback.",
   "type": "module",
   "license": "MIT",

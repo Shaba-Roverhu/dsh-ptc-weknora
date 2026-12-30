@@ -1,4 +1,4 @@
-# Independent preset based on the DSH 0.4.0-rc.1 PTC composition
+# Independent preset based on the DSH 0.4.0-rc.2 and 0.4.1-alpha.1 PTC compositions
 # (dsh-web-app/presets/ptc.patch.yml).
 # The scoped knowledge flow mounts the same PTC root; do not mount it twice.
 - insert:
@@ -46,6 +46,16 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-cua
+            name: '@deepseek-ai/dsh-tool-cua'
+            disabled: !!js >-
+              (() => {
+                const host = process.getBuiltinModule('node:module').createRequire(baseUrl)
+                try { host.resolve('@deepseek-ai/dsh-tool-cua'); return false }
+                catch (error) { if (error.code === 'MODULE_NOT_FOUND') return true; throw error }
+              })()
+            config:
+              exposedTool: cua
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
@@ -124,6 +134,12 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
+          # Cordis and market packages also ship on legacy hosts. Follow their
+          # PTC defaults: 0.4.1 (including previews) added both to this mode.
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+            disabled: !!js >-
+              !/^0[.]4[.][1-9]/.test(process.getBuiltinModule('node:module').createRequire(baseUrl)('@deepseek-ai/dsh-agent-preset/package.json').version)
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-document
@@ -133,7 +149,9 @@
             disabled: !!js "!ctx.get('profileContext')"
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: true
+            disabled: !!js >-
+              !ctx.get('profileContext') ||
+              !/^0[.]4[.][1-9]/.test(process.getBuiltinModule('node:module').createRequire(baseUrl)('@deepseek-ai/dsh-agent-preset/package.json').version)
           - id: weknora-flow
             name: '@shabahu/dsh-ptc-weknora/flow'
             config: {}

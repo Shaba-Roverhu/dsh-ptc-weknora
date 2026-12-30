@@ -2,7 +2,7 @@
 
 [![npm 版本](https://img.shields.io/npm/v/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![npm 每月下载量](https://img.shields.io/npm/dm/@shabahu/dsh-ptc-weknora)](https://www.npmjs.com/package/@shabahu/dsh-ptc-weknora) [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**v0.2.16** · 在 DeepSeek Harness（DSH）中新增独立的「PTC 知识增强」模式，不替换原有 PTC 或默认模式。处理任务时先查 WeKnora、按相关性核对原文，再把经验证且值得复用的结论查重写回。只读、评审和计划任务不写库。
+**v0.2.17** · 在 DeepSeek Harness（DSH）中新增独立的「PTC 知识增强」模式，不替换原有 PTC 或默认模式。处理任务时先查 WeKnora、按相关性核对原文，再把经验证且值得复用的结论查重写回。只读、评审和计划任务不写库。
 
 ## 安装与配置
 
@@ -32,7 +32,7 @@
 
 ## 开发与维护
 
-DSH 兼容范围 `^0.3.0-rc.1 || ^0.4.0-rc.1`，已在 `0.3.0-rc.5` 和 `0.4.0-rc.1` 上测试。详见[知识流程与维护参考](docs/knowledge-flow.md)。
+DSH 兼容范围 `^0.3.0-rc.1 || ^0.4.0-rc.1`。已在 `0.3.0-rc.5`、`0.4.0-rc.1`、`0.4.0-rc.2` 和预览版 `0.4.1-alpha.1` 上测试。新版预设可接入宿主提供的电脑操作、只读 Cordis 检查和插件市场，不会自动开启权限。详见[知识流程与维护参考](docs/knowledge-flow.md#dsh-预设兼容性)。
 
 ```sh
 node --test tests/*.test.js

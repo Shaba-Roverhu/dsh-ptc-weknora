@@ -24,6 +24,27 @@ const progress = plugins.find(row => row.id === 'progress-updates');
 const baseUrl = pathToFileURL(path.join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
 const useProgress = !interpolate({ baseUrl }, progress.disabled);
 assert.equal(useProgress, official.some(row => row.name === progress.name));
+// Compare effective rows, not just the presence of a package on disk. Older
+// hosts ship both Cordis and market modules without enabling them in PTC.
+function enabled(rows, id, hasProfile = true) {
+  const matches = rows.filter(row => row.id === id);
+  assert.ok(matches.length <= 1, `duplicate preset entry: ${id}`);
+  const ctx = { get: key => key === 'profileContext' && hasProfile ? {} : undefined };
+  const row = matches[0];
+  if (row && !interpolate({ baseUrl, ctx }, row.disabled)) return row;
+}
+for (const id of ['tool-cua', 'tool-cordis', 'tool-plugin-market', 'tool-plugin-manager']) {
+  for (const profile of [false, true]) {
+    const row = enabled(plugins, id, profile);
+    const expected = enabled(official, id, profile);
+    assert.equal(row?.name, expected?.name, `${dsh} ${id} profile=${profile}`);
+    assert.deepEqual(row?.config, expected?.config);
+    if (row) require.resolve(row.name);
+  }
+}
+const cua = enabled(plugins, 'tool-cua');
+const cordis = enabled(plugins, 'tool-cordis');
+const market = enabled(plugins, 'tool-plugin-market');
 assert.equal(plugins.filter(row => row.name === manifest.name + '/flow').length, 1);
 assert.ok(!plugins.some(row => row.name === '@deepseek-ai/dsh-tool-registry-ptc'));
 for (const id of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork']) {
@@ -80,6 +101,22 @@ await ctx.plugin(SessionProjectionRegistry);
 await ctx.plugin(SystemPrompt);
 if (useProgress) await ctx.plugin(await load(progress.name));
 await ctx.plugin(Tools);
+// Mount real host adapters against memory-only providers. Never control the
+// desktop or query a live market in this fixture.
+const mounted = [];
+if (cua) {
+  ctx.provide('cuaTools', { mount(_scope, name) { mounted.push(name); } });
+  await ctx.plugin(await load(cua.name), cua.config).await();
+}
+assert.deepEqual(mounted, cua ? ['cua'] : []);
+if (cordis) {
+  ctx.provide('cordisInspect', { list: () => [] });
+  await ctx.plugin(await load(cordis.name)).await();
+}
+if (market) {
+  ctx.provide('pluginMarket', { listIndexes: () => [] });
+  await ctx.plugin(await load(market.name)).await();
+}
 ctx.on('session/flush', () => { flushCount++; });
 const genericOutput = { schema: {}, render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] };
 function register(name, execute) { return ctx.tools.register({ name, description: name, parameters: { type: 'object', additionalProperties: true }, output: genericOutput, execute }); }
@@ -210,6 +247,15 @@ try {
   appendUser(session, createUserMessage({ content: 'Verify the new mode' }));
   assert.deepEqual(ctx.tools.getAll(agent).map(t => t.name), ['run_code']);
   assert.equal(ctx.tools.get(catalogName, agent), undefined); checks++;
+  const sdk = prompt.sections.find(s => s.name === 'tools:sdk').text;
+  assert.equal(/\bcordis_inspect\b/.test(sdk), !!cordis); checks++;
+  assert.equal(/\bplugin_market\b/.test(sdk), !!market); checks++;
+  if (cordis) {
+    assert.deepEqual(success(await run('cordis_inspect', {})), { providers: [] }); checks++;
+  }
+  if (market) {
+    assert.match((await run('plugin_market', { action: 'list_indexes' })).error.message, /先调用/); checks++;
+  }
   assert.match((await run('bash', {})).error.message, /先调用/); checks++;
   assert.equal((await run('knowledge_task', { action: 'typo', topic: 'bad' })).isError, true); checks++;
   const discovered = success(await run('knowledge_task', { action: 'begin', topic: 'verify new mode' }));
@@ -973,5 +1019,5 @@ try {
   intercept = undefined;
   assert.equal((await status()).currentInputAcknowledged, false);
   assert.equal((await run('bash', {})).isError, true); checks++;
-  console.log(JSON.stringify({ dsh, useProgress, runtime: process.versions.electron, checks, remoteWrites, documentCount: docs.size, fixtureOnly: true, realNetworkCalls: 0 }));
+  console.log(JSON.stringify({ dsh, useProgress, cua: mounted, cordis: !!cordis, market: !!market, runtime: process.versions.electron, checks, remoteWrites, documentCount: docs.size, fixtureOnly: true, realNetworkCalls: 0 }));
 } finally { await ctx.fiber.dispose(); }

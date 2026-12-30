@@ -147,6 +147,22 @@ test('delete matches receipt target, base and document, including legacy default
   assert.equal(state.entries.legacy.status, 'deleted');
   assert.deepEqual(pendingEntries(state).map(entry => entry.id), ['t']);
 });
+test('Cordis inspection is read-only; computer and plugin operations still require a ready task', () => {
+  const pending = ready({ hits: [{ knowledge_id: 'unchecked' }] });
+  for (const name of ['cordis_inspect', 'cordis_inspect_list', 'cordis_inspect_query']) {
+    for (const state of [initialState(), pending, ready({ planOnly: true })]) {
+      assert.equal(gateReason({ name }, state), undefined);
+      assert.equal(gateReason({ name }, state, { planActive: true }), undefined);
+    }
+  }
+  for (const name of ['cua', 'cua_run_code', 'plugin_market', 'plugin_manager']) {
+    assert.match(gateReason({ name }, initialState()), /先调用/);
+    assert.match(gateReason({ name }, pending), /knowledge_read/);
+    assert.match(gateReason({ name }, ready({ planOnly: true })), /计划模式/);
+    assert.match(gateReason({ name }, ready(), { planActive: true }), /计划模式/);
+    assert.equal(gateReason({ name }, ready()), undefined);
+  }
+});
 test('progress queries are read-only; ending a read-only task does not end native planning', () => {
   const open = ready({ planOnly: true, retrieval: 'failed' });
   const closed = ready({ planOnly: true, closed: true });

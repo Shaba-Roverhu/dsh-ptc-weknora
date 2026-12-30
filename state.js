@@ -6,8 +6,11 @@ export const FLOW_VERSION = 1;
 export const FLOW_TOOLS = new Set(['knowledge_task', 'knowledge_writeback', 'knowledge_read']);
 export const MCP_PREFIX = 'mcp__weknora-zcode__';
 export const WRITE_NAMES = new Set(['add_document', 'update_document', 'delete_document']);
-const PROGRESS_READS = ['timeline_read', 'timeline_pull', 'team_task_get', 'team_task_list'];
-const PREPARATION = new Set([...PROGRESS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_writeback', 'ask_user_question', 'skill', 'cordis_inspect_list', 'cordis_inspect_query', 'working_directory', 'list_agents', 'send_message', 'job_list', 'job_output', 'job_kill', 'get_goal']);
+const STATUS_READS = [
+  'timeline_read', 'timeline_pull', 'team_task_get', 'team_task_list',
+  'cordis_inspect', 'cordis_inspect_list', 'cordis_inspect_query',
+];
+const PREPARATION = new Set([...STATUS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_writeback', 'ask_user_question', 'skill', 'working_directory', 'list_agents', 'send_message', 'job_list', 'job_output', 'job_kill', 'get_goal']);
 export const READ_NAMES = new Set(['list_knowledge_bases', 'list_documents', 'search_knowledge', 'grep_chunks', 'read_document', 'ask', 'wiki_index', 'wiki_search', 'wiki_read_page']);
 // Both are read-only in plan mode; document reads still need a live scope.
 export const LOCAL_READ_TOOLS = new Set(['knowledge_status', 'knowledge_read']);
@@ -16,7 +19,7 @@ function isIdentityRead(exec) {
   const p = String(exec.arguments?.file_path ?? '').replaceAll('\\\\', '/');
   return /(?:^|\/)(?:AGENTS(?:\.local)?\.md|CLAUDE(?:\.local)?\.md|SKILL\.md|package\.json|pyproject\.toml|Cargo\.toml)$/.test(p) || /\/\.git\/(?:config|commondir)$/.test(p);
 }
-const PLAN_READS = new Set([...PROGRESS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_read', 'ask_user_question', 'skill', 'read', 'glob', 'grep', 'read_image', 'working_directory', 'cordis_inspect_list', 'cordis_inspect_query', 'web_search', 'web_fetch', 'exit_plan_mode', 'list_agents', 'send_message', 'get_goal', 'job_list', 'job_output', 'job_kill']);
+const PLAN_READS = new Set([...STATUS_READS, 'run_code', 'knowledge_task', 'knowledge_status', 'knowledge_read', 'ask_user_question', 'skill', 'read', 'glob', 'grep', 'read_image', 'working_directory', 'web_search', 'web_fetch', 'exit_plan_mode', 'list_agents', 'send_message', 'get_goal', 'job_list', 'job_output', 'job_kill']);
 export function initialState(header = {}) {
   return { version: 1, sessionId: String(header.id ?? ''), child: header.origin === 'subagent', userSeq: -1, turn: 0, planActive: false, activeId: null, tasks: {}, entries: {}, mappings: {}, calls: {} };
 }
